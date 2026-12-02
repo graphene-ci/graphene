@@ -104,6 +104,10 @@ func TestFullContour(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer registry.Close()
+	// The traces backend as the door sees it: the spans of the server
+	// and of every worker arrive here. A traces backend is also what
+	// makes the server observe its own records.
+	traces := newTraceCapture(t)
 	cfg := config.Config{
 		RegistryUpstream: registry.URL,
 		Listen:           doorAddr,
@@ -114,6 +118,7 @@ func TestFullContour(t *testing.T) {
 			{Token: adminToken, Role: "admin", Namespace: "*"},
 		},
 		BlobDir:               blobDir,
+		OtelTraces:            traces.URL + "/insert/opentelemetry/v1/traces",
 		AgentHeartbeatSeconds: 1,
 		SweepSeconds:          2,
 		ReapSeconds:           2,
@@ -232,6 +237,10 @@ func TestFullContour(t *testing.T) {
 	// process, capability published and required, selection fanned out,
 	// artifact uploaded and attached, stand transfer done, cleanup ran.
 	awaitStatus(ctx, t, doorAddr, "completed")
+
+	// One run is one trace: the server's own client started the run — the
+	// start span is its root — and the run worker continued that trace.
+	traces.awaitTrace(t, "e2e")
 
 	// A service account's issued token reaches the registry door through
 	// its bindings, like every API door: developer in "default" may push

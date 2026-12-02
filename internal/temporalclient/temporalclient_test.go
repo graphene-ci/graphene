@@ -1,0 +1,64 @@
+package temporalclient
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// sdkDial matches the SDK's client.Dial, not a package named ...client.
+var sdkDial = regexp.MustCompile(`(^|[^A-Za-z0-9_])client\.Dial\(`)
+
+// skipDirs are walked past: tools and dependencies, not the server.
+var skipDirs = map[string]bool{"node_modules": true, ".git": true, "bin": true}
+
+// Temporal is dialed in one place. A client made anywhere else starts
+// workflows without a trace: the per-namespace workers once did, and no
+// run had a start span.
+func TestTemporalIsDialedInOnePlace(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = repo.Close() }()
+
+	var elsewhere []string
+	relative := func(path string) string {
+		return filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))
+	}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case d.IsDir():
+			if skipDirs[d.Name()] && path != root {
+				return filepath.SkipDir
+			}
+		case strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") && !strings.HasSuffix(path, ".pb.go"):
+			raw, err := repo.ReadFile(relative(path))
+			if err != nil {
+				return err
+			}
+			// The SDK's own call, not this package's: "temporalclient.Dial("
+			// is the one allowed way and contains the same letters.
+			if sdkDial.Match(raw) && relative(path) != "internal/temporalclient/temporalclient.go" {
+				elsewhere = append(elsewhere, relative(path))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(elsewhere) != 0 {
+		t.Fatalf("Temporal dialed outside internal/temporalclient: %v", elsewhere)
+	}
+}

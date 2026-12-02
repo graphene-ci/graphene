@@ -28,8 +28,6 @@ import (
 	"github.com/gopherex/xshutdown"
 	"github.com/soheilhy/cmux"
 	"go.temporal.io/sdk/client"
-	temporalotel "go.temporal.io/sdk/contrib/opentelemetry"
-	"go.temporal.io/sdk/interceptor"
 	"google.golang.org/grpc"
 	hv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
@@ -58,6 +56,7 @@ import (
 	"github.com/graphene-ci/graphene/internal/secrets"
 	"github.com/graphene-ci/graphene/internal/services"
 	"github.com/graphene-ci/graphene/internal/telemetry"
+	"github.com/graphene-ci/graphene/internal/temporalclient"
 	"github.com/graphene-ci/graphene/internal/temporalproxy"
 	"github.com/graphene-ci/graphene/internal/worker"
 	"github.com/graphene-ci/pipeline/pkg/id"
@@ -73,8 +72,9 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	)
 
 	// The server's own telemetry comes FIRST: whatever takes the tracer
-	// provider, the Temporal client below included, binds to the provider
-	// present at its creation.
+	// provider, every Temporal client of this server included (also the
+	// ones the namespaces dial later), binds to the provider present at
+	// its creation.
 	if shutdownObs, oerr := wireOwnTelemetry(ctx, cfg); oerr != nil {
 		log.Warn("server telemetry not wired", xlog.Err(oerr))
 	} else if shutdownObs != nil {
@@ -82,7 +82,7 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 		log.Info("server telemetry wired", xlog.String("door", loopbackDoor(cfg.Listen)))
 	}
 
-	temporalClient, err := dialTemporal(cfg, log)
+	temporalClient, err := temporalclient.Dial(cfg.TemporalHostPort, cfg.TemporalNamespace, logging.Temporal(log))
 	if err != nil {
 		return err
 	}
@@ -555,29 +555,6 @@ func wireOwnTelemetry(ctx context.Context, cfg config.Config) (func(context.Cont
 		Namespace: nsflow.SystemNamespace,
 		Role:      "server",
 	})
-}
-
-// dialTemporal connects to Temporal with a client that carries the trace
-// into the workflows it STARTS: a record the server starts from an
-// activity continues that activity's trace, while the describe polls and
-// the signals open no span and a parent is never set twice. Dial only
-// after wireOwnTelemetry — the tracing interceptor binds to the tracer
-// provider present when it is created.
-func dialTemporal(cfg config.Config, log *xlog.Logger) (client.Client, error) {
-	tracing, err := temporalotel.NewTracingInterceptor(temporalotel.TracerOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("tracing interceptor: %w", err)
-	}
-	c, err := client.Dial(client.Options{
-		HostPort:     cfg.TemporalHostPort,
-		Namespace:    cfg.TemporalNamespace,
-		Logger:       logging.Temporal(log),
-		Interceptors: []interceptor.ClientInterceptor{obs.TraceStarts(tracing)},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("temporal: %w", err)
-	}
-	return c, nil
 }
 
 // firstAdminToken is the credential the server presents to itself; the

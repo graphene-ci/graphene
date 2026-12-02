@@ -30,6 +30,7 @@ import (
 	"github.com/graphene-ci/graphene/internal/nsflow"
 	"github.com/graphene-ci/graphene/internal/ops"
 	"github.com/graphene-ci/graphene/internal/secrets"
+	"github.com/graphene-ci/graphene/internal/temporalclient"
 	"github.com/graphene-ci/graphene/internal/worker"
 	"github.com/graphene-ci/pipeline/pkg/id"
 )
@@ -183,11 +184,9 @@ func (m *Manager) build(namespace string) (*Bundle, error) {
 	// The bundle's own lifetime, under the server's: retiring one
 	// namespace must not touch the others.
 	ctx, stop := context.WithCancel(m.ctx)
-	c, err := client.Dial(client.Options{
-		HostPort:  m.deps.TemporalHostPort,
-		Namespace: namespace,
-		Logger:    m.deps.TemporalLogger,
-	})
+	// The namespace's one client: its worker's activities start records
+	// and runs through it, and those starts carry the trace.
+	c, err := temporalclient.Dial(m.deps.TemporalHostPort, namespace, m.deps.TemporalLogger)
 	if err != nil {
 		stop()
 		return nil, fmt.Errorf("namespace %s: %w", namespace, err)

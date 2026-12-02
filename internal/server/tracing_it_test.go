@@ -20,6 +20,8 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/graphene-ci/graphene/internal/config"
+	"github.com/graphene-ci/graphene/internal/logging"
+	"github.com/graphene-ci/graphene/internal/temporalclient"
 )
 
 // spanDoor stands where the server's telemetry door stands: it keeps the
@@ -87,7 +89,7 @@ func TestServerClientCarriesTheTrace(t *testing.T) {
 	log := xlog.New(xlog.NopCore{})
 	detached := trace.ContextWithSpanContext(ctx, trace.SpanContext{})
 
-	early, err := dialTemporal(cfg, log)
+	early, err := temporalclient.Dial(cfg.TemporalHostPort, cfg.TemporalNamespace, logging.Temporal(log))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +102,7 @@ func TestServerClientCarriesTheTrace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wire telemetry: %v", err)
 	}
-	late, err := dialTemporal(cfg, log)
+	late, err := temporalclient.Dial(cfg.TemporalHostPort, cfg.TemporalNamespace, logging.Temporal(log))
 	if err != nil {
 		t.Fatal(err)
 	}
