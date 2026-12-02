@@ -1,12 +1,16 @@
 package temporalclient
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 // sdkDial matches the SDK's client.Dial, not a package named ...client.
@@ -60,5 +64,44 @@ func TestTemporalIsDialedInOnePlace(t *testing.T) {
 	}
 	if len(elsewhere) != 0 {
 		t.Fatalf("Temporal dialed outside internal/temporalclient: %v", elsewhere)
+	}
+}
+
+type activityKey struct{}
+
+// A detached context carries no span and nothing else of its parent, but
+// keeps the parent's deadline and dies when it does.
+func TestDetached(t *testing.T) {
+	t.Parallel()
+	activity, cancelActivity := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelActivity()
+	inActivity := context.WithValue(trace.ContextWithRemoteSpanContext(activity, trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1, 2, 3}, SpanID: trace.SpanID{4, 5}, TraceFlags: trace.FlagsSampled,
+	})), activityKey{}, "kept")
+
+	rooted, release := Detached(inActivity)
+	defer release()
+
+	if trace.SpanFromContext(rooted).SpanContext().IsValid() {
+		t.Fatal("a detached context still carries the activity's span")
+	}
+	if rooted.Value(activityKey{}) != nil {
+		t.Fatal("a detached context still carries the activity's values")
+	}
+	activityDeadline, _ := activity.Deadline()
+	rootedDeadline, ok := rooted.Deadline()
+	if !ok || !rootedDeadline.Equal(activityDeadline) {
+		t.Fatalf("deadline %v, want the activity's %v", rootedDeadline, activityDeadline)
+	}
+
+	cancelActivity()
+	select {
+	case <-rooted.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the detached context outlived its activity")
+	}
+	release()
+	if rooted.Err() != context.Canceled {
+		t.Fatalf("err %v after release, want canceled", rooted.Err())
 	}
 }

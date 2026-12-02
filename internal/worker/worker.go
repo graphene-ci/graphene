@@ -50,6 +50,7 @@ import (
 	"github.com/graphene-ci/graphene/internal/secrets"
 	"github.com/graphene-ci/graphene/internal/sourceflow"
 	"github.com/graphene-ci/graphene/internal/standflow"
+	"github.com/graphene-ci/graphene/internal/temporalclient"
 	"github.com/graphene-ci/graphene/internal/triggerflow"
 	"github.com/graphene-ci/graphene/internal/valueflow"
 	agentflow "github.com/graphene-ci/pipeline/pkg/flow/agent"
@@ -61,7 +62,6 @@ import (
 	manifestpb "github.com/graphene-ci/pipeline/pkg/proto/manifest/v1"
 	"github.com/graphene-ci/pipeline/pkg/ref"
 	"github.com/graphene-ci/pipeline/pkg/wire"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -377,7 +377,8 @@ func (s *Worker) autoStartRun(ctx context.Context, req pipelineflow.StartReq) (s
 	// One run is one trace, rooted at the run: a scheduled start is cut
 	// loose from the pipeline record's trace, or every run of a pipeline
 	// would lie in one trace. The correlation stays on graphene.run.
-	rooted := trace.ContextWithSpanContext(ctx, trace.SpanContext{})
+	rooted, release := temporalclient.Detached(ctx)
+	defer release()
 	if err := s.startRun(rooted, runId, req.PipelineId, params, st.Image, req.Labels, trigger, ""); err != nil {
 		return "", err
 	}

@@ -1,10 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"os"
-	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -13,10 +13,15 @@ import (
 	"github.com/gopherex/xlog"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/log/global"
-	"go.opentelemetry.io/otel/trace"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	temporalotel "go.temporal.io/sdk/contrib/opentelemetry"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
 
 	"github.com/graphene-ci/graphene/internal/config"
@@ -25,11 +30,11 @@ import (
 )
 
 // spanDoor stands where the server's telemetry door stands: it keeps the
-// names of the spans that reach it.
+// spans that reach it.
 type spanDoor struct {
 	coltracepb.UnimplementedTraceServiceServer
 	mu    sync.Mutex
-	names []string
+	spans []*tracepb.Span
 }
 
 func (d *spanDoor) Export(_ context.Context, req *coltracepb.ExportTraceServiceRequest) (*coltracepb.ExportTraceServiceResponse, error) {
@@ -37,24 +42,38 @@ func (d *spanDoor) Export(_ context.Context, req *coltracepb.ExportTraceServiceR
 	defer d.mu.Unlock()
 	for _, rs := range req.GetResourceSpans() {
 		for _, ss := range rs.GetScopeSpans() {
-			for _, s := range ss.GetSpans() {
-				d.names = append(d.names, s.GetName())
-			}
+			d.spans = append(d.spans, ss.GetSpans()...)
 		}
 	}
 	return &coltracepb.ExportTraceServiceResponse{}, nil
 }
 
-func (d *spanDoor) spanNames() []string {
+// named returns the spans with that name.
+func (d *spanDoor) named(name string) []*tracepb.Span {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return slices.Clone(d.names)
+	var out []*tracepb.Span
+	for _, s := range d.spans {
+		if s.GetName() == name {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+const tracingQueue = "server-tracing-it"
+
+// outerWorkflow runs the activity a schedule's start runs in.
+func outerWorkflow(ctx workflow.Context) error {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+	return workflow.ExecuteActivity(ctx, "starter").Get(ctx, nil)
 }
 
 // Against a real dev server, opt-in (GRAPHENE_TEMPORAL_IT=1, TEMPORAL_CLI):
-// the server's client carries the trace into the workflows it starts only
-// when it was dialed AFTER the server's own telemetry was wired. Dialect
-// first, as the server once did, and a start exports no span at all.
+// the server's client carries the trace into the workflows it starts, and
+// only a client dialed AFTER the server's own telemetry was wired exports
+// anything. Inside an activity the start continues the activity's trace,
+// and a detached start — the way a schedule starts a run — begins its own.
 func TestServerClientCarriesTheTrace(t *testing.T) {
 	if ok, err := strconv.ParseBool(os.Getenv("GRAPHENE_TEMPORAL_IT")); err != nil || !ok {
 		t.Skip("set GRAPHENE_TEMPORAL_IT=1 and TEMPORAL_CLI to run against a dev server")
@@ -86,15 +105,22 @@ func TestServerClientCarriesTheTrace(t *testing.T) {
 	// The server listens on the door's address: its own telemetry goes
 	// to itself there, and a traces backend is what makes it wired.
 	cfg := config.Config{TemporalHostPort: srv.FrontendHostPort(), Listen: ln.Addr().String(), OtelTraces: "http://backend/insert/opentelemetry/v1/traces"}
-	log := xlog.New(xlog.NopCore{})
-	detached := trace.ContextWithSpanContext(ctx, trace.SpanContext{})
-
-	early, err := temporalclient.Dial(cfg.TemporalHostPort, cfg.TemporalNamespace, logging.Temporal(log))
-	if err != nil {
-		t.Fatal(err)
+	dial := func() client.Client {
+		c, err := temporalclient.Dial(cfg.TemporalHostPort, cfg.TemporalNamespace, logging.Temporal(xlog.New(xlog.NopCore{})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
 	}
+	start := func(c client.Client, ctx context.Context, id string) error {
+		_, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: tracingQueue, ID: id}, id)
+		return err
+	}
+
+	// Dialed first, as the server once did: a start exports no span.
+	early := dial()
 	defer early.Close()
-	if _, err := early.ExecuteWorkflow(detached, client.StartWorkflowOptions{TaskQueue: "server-tracing-it", ID: "early-run"}, "early"); err != nil {
+	if err := start(early, ctx, "early"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -102,25 +128,66 @@ func TestServerClientCarriesTheTrace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wire telemetry: %v", err)
 	}
-	late, err := temporalclient.Dial(cfg.TemporalHostPort, cfg.TemporalNamespace, logging.Temporal(log))
+	late := dial()
+	defer late.Close()
+
+	// The server worker, with the same tracing: an activity's context is
+	// what a schedule's start runs in.
+	tracing, err := temporalotel.NewTracingInterceptor(temporalotel.TracerOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer late.Close()
-	if _, err := late.ExecuteWorkflow(detached, client.StartWorkflowOptions{TaskQueue: "server-tracing-it", ID: "late-run"}, "late"); err != nil {
+	w := worker.New(late, tracingQueue, worker.Options{Interceptors: []interceptor.WorkerInterceptor{tracing}})
+	w.RegisterWorkflow(outerWorkflow)
+	w.RegisterActivityWithOptions(func(ctx context.Context) error {
+		if err := start(late, ctx, "attached"); err != nil {
+			return err
+		}
+		// The way a schedule starts a run: cut loose from the activity.
+		rooted, release := temporalclient.Detached(ctx)
+		defer release()
+		return start(late, rooted, "loose")
+	}, activity.RegisterOptions{Name: "starter"})
+	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
+	defer w.Stop()
+	if run, err := late.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: tracingQueue, ID: "outer"}, outerWorkflow); err != nil {
+		t.Fatal(err)
+	} else if err := run.Get(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer flushCancel()
 	_ = shutdown(flushCtx)
 
-	names := door.spanNames()
-	if slices.Contains(names, "StartWorkflow:early") {
-		t.Fatalf("a client dialed before the telemetry was wired traced a start: %v", names)
+	if len(door.named("StartWorkflow:early")) != 0 {
+		t.Fatal("a client dialed before the telemetry was wired traced a start")
 	}
-	if !slices.Contains(names, "StartWorkflow:late") {
-		t.Fatalf("a client dialed after the telemetry was wired exported %v, want StartWorkflow:late", names)
+	for _, name := range []string{"RunActivity:starter", "StartWorkflow:attached", "StartWorkflow:loose"} {
+		if len(door.named(name)) == 0 {
+			t.Fatalf("%s never reached the door; got %v", name, doorNames(door))
+		}
 	}
+	activity := door.named("RunActivity:starter")[0]
+	if attached := door.named("StartWorkflow:attached")[0]; !bytes.Equal(attached.GetParentSpanId(), activity.GetSpanId()) {
+		t.Fatalf("a start on the activity's context has parent %x, want the activity %x", attached.GetParentSpanId(), activity.GetSpanId())
+	}
+	if loose := door.named("StartWorkflow:loose")[0]; len(loose.GetParentSpanId()) != 0 {
+		t.Fatalf("a detached start has parent %x, want a trace of its own", loose.GetParentSpanId())
+	}
+}
+
+// doorNames lists what reached the door, for a failure message.
+func doorNames(d *spanDoor) []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []string
+	for _, s := range d.spans {
+		out = append(out, s.GetName())
+	}
+	return out
 }
 
 // restoreGlobals puts the process's telemetry providers back once the

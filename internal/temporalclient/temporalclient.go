@@ -2,6 +2,7 @@
 package temporalclient
 
 import (
+	"context"
 	"fmt"
 
 	"go.temporal.io/sdk/client"
@@ -36,4 +37,28 @@ func Dial(hostPort, namespace string, logger log.Logger) (client.Client, error) 
 		return nil, fmt.Errorf("temporal: %w", err)
 	}
 	return c, nil
+}
+
+// Detached returns a context on which a workflow starts on a trace of its
+// own, and a function to release it. The context lives and dies with ctx:
+// its deadline is kept and its cancellation reaches it.
+//
+// An activity's context carries the activity's span twice — as
+// OpenTelemetry's current span and in a value the Temporal tracing
+// interceptor keeps beside it — so a start made on that context, or on a
+// copy holding an empty OpenTelemetry span, continues the activity's
+// trace. Only a context carrying neither begins a new one. Everything
+// else ctx held is left behind with it: what starts a run on its own
+// trace needs nothing of the activity but its lifetime.
+func Detached(ctx context.Context) (context.Context, context.CancelFunc) {
+	rooted, cancel := context.WithCancel(context.Background())
+	if deadline, ok := ctx.Deadline(); ok {
+		cancel()
+		rooted, cancel = context.WithDeadline(context.Background(), deadline)
+	}
+	stop := context.AfterFunc(ctx, cancel)
+	return rooted, func() {
+		stop()
+		cancel()
+	}
 }
