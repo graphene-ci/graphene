@@ -28,6 +28,8 @@ import (
 	"github.com/gopherex/xshutdown"
 	"github.com/soheilhy/cmux"
 	"go.temporal.io/sdk/client"
+	temporalotel "go.temporal.io/sdk/contrib/opentelemetry"
+	"go.temporal.io/sdk/interceptor"
 	"google.golang.org/grpc"
 	hv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
@@ -70,10 +72,18 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 		xshutdown.WithErrorHandler(func(err error) { log.Error("shutdown", xlog.Err(err)) }),
 	)
 
+	tracing, err := temporalotel.NewTracingInterceptor(temporalotel.TracerOptions{})
+	if err != nil {
+		return fmt.Errorf("tracing interceptor: %w", err)
+	}
 	temporalClient, err := client.Dial(client.Options{
 		HostPort:  cfg.TemporalHostPort,
 		Namespace: cfg.TemporalNamespace,
 		Logger:    logging.Temporal(log),
+		// A record the server starts from an activity continues that
+		// activity's trace. Only starts are traced: the describe polls
+		// and the signals are not, and a parent is never set twice.
+		Interceptors: []interceptor.ClientInterceptor{obs.TraceStarts(tracing)},
 	})
 	if err != nil {
 		return fmt.Errorf("temporal: %w", err)

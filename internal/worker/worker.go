@@ -61,6 +61,7 @@ import (
 	manifestpb "github.com/graphene-ci/pipeline/pkg/proto/manifest/v1"
 	"github.com/graphene-ci/pipeline/pkg/ref"
 	"github.com/graphene-ci/pipeline/pkg/wire"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -373,7 +374,11 @@ func (s *Worker) autoStartRun(ctx context.Context, req pipelineflow.StartReq) (s
 			time.Now().UTC().Format("20060102-150405"))
 	}
 	trigger := triggerLabelValue(st.Manifest, req.Trigger)
-	if err := s.startRun(ctx, runId, req.PipelineId, params, st.Image, req.Labels, trigger, ""); err != nil {
+	// One run is one trace, rooted at the run: a scheduled start is cut
+	// loose from the pipeline record's trace, or every run of a pipeline
+	// would lie in one trace. The correlation stays on graphene.run.
+	rooted := trace.ContextWithSpanContext(ctx, trace.SpanContext{})
+	if err := s.startRun(rooted, runId, req.PipelineId, params, st.Image, req.Labels, trigger, ""); err != nil {
 		return "", err
 	}
 	return runId, nil

@@ -271,6 +271,15 @@ func machineFacts(f *agentpb.Facts) *agentflow.MachineFacts {
 		OSReleaseLike:    f.GetOsReleaseLike(),
 		OSReleaseVersion: f.GetOsReleaseVersion(),
 		KernelRelease:    f.GetKernelRelease(),
+		SystemVendor:     f.GetSystemVendor(),
+		Virtualized:      f.GetVirtualized(),
+	}
+	if cpu := f.GetCpu(); cpu != nil {
+		out.CPU = &agentflow.CPU{
+			ModelName: cpu.GetModelName(), VendorId: cpu.GetVendorId(),
+			Sockets: cpu.GetSockets(), CoresPerSocket: cpu.GetCoresPerSocket(), ThreadsPerCore: cpu.GetThreadsPerCore(),
+			BaseMhz: cpu.GetBaseMhz(), MaxMhz: cpu.GetMaxMhz(), NumaNodes: cpu.GetNumaNodes(),
+		}
 	}
 	for _, iface := range f.GetInterfaces() {
 		out.Interfaces = append(out.Interfaces, agentflow.InterfaceAddrs{

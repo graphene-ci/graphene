@@ -2,8 +2,8 @@ package agents
 
 import (
 	"context"
-	"fmt"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -12,6 +12,7 @@ import (
 	"github.com/gopherex/xlog"
 	agentpb "github.com/graphene-ci/agent/pkg/proto/agent/v1"
 	"github.com/graphene-ci/graphene/internal/auth"
+	agentflow "github.com/graphene-ci/pipeline/pkg/flow/agent"
 	"google.golang.org/grpc"
 )
 
@@ -160,6 +161,30 @@ func TestMachineFactsCarryDisks(t *testing.T) {
 	other := &agentpb.Facts{Hostname: "db-1"}
 	if digest(f) == digest(other) {
 		t.Fatal("a disk change must change the facts digest")
+	}
+}
+
+// The processor identity reaches the record whole, and a change in it is
+// a facts change.
+func TestMachineFactsCarryCPU(t *testing.T) {
+	t.Parallel()
+	cpu := &agentpb.Facts_Cpu{ModelName: "EPYC 7R32", VendorId: "AuthenticAMD", Sockets: 2, CoresPerSocket: 16, ThreadsPerCore: 2, MaxMhz: 3400, NumaNodes: 2}
+	f := &agentpb.Facts{Hostname: "db-1", Cpu: cpu, SystemVendor: "QEMU", Virtualized: true}
+	got := machineFacts(f)
+	if got.SystemVendor != "QEMU" || !got.Virtualized {
+		t.Fatalf("facts %+v", got)
+	}
+	want := &agentflow.CPU{ModelName: "EPYC 7R32", VendorId: "AuthenticAMD", Sockets: 2, CoresPerSocket: 16, ThreadsPerCore: 2, MaxMhz: 3400, NumaNodes: 2}
+	if got.CPU == nil || *got.CPU != *want {
+		t.Fatalf("cpu %+v, want %+v", got.CPU, want)
+	}
+	if bare := machineFacts(&agentpb.Facts{Hostname: "db-1"}); bare.CPU != nil || bare.Virtualized {
+		t.Fatalf("a machine without a processor report carries none: %+v", bare)
+	}
+	other := &agentpb.Facts{Hostname: "db-1", SystemVendor: "QEMU", Virtualized: true,
+		Cpu: &agentpb.Facts_Cpu{ModelName: "EPYC 7R32", VendorId: "AuthenticAMD", Sockets: 1, CoresPerSocket: 16, ThreadsPerCore: 2, MaxMhz: 3400, NumaNodes: 2}}
+	if digest(f) == digest(other) {
+		t.Fatal("a processor change must change the facts digest")
 	}
 }
 
