@@ -72,21 +72,19 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 		xshutdown.WithErrorHandler(func(err error) { log.Error("shutdown", xlog.Err(err)) }),
 	)
 
-	tracing, err := temporalotel.NewTracingInterceptor(temporalotel.TracerOptions{})
-	if err != nil {
-		return fmt.Errorf("tracing interceptor: %w", err)
+	// The server's own telemetry comes FIRST: whatever takes the tracer
+	// provider, the Temporal client below included, binds to the provider
+	// present at its creation.
+	if shutdownObs, oerr := wireOwnTelemetry(ctx, cfg); oerr != nil {
+		log.Warn("server telemetry not wired", xlog.Err(oerr))
+	} else if shutdownObs != nil {
+		stop.RegisterFnErr(shutdownObs)
+		log.Info("server telemetry wired", xlog.String("door", loopbackDoor(cfg.Listen)))
 	}
-	temporalClient, err := client.Dial(client.Options{
-		HostPort:  cfg.TemporalHostPort,
-		Namespace: cfg.TemporalNamespace,
-		Logger:    logging.Temporal(log),
-		// A record the server starts from an activity continues that
-		// activity's trace. Only starts are traced: the describe polls
-		// and the signals are not, and a parent is never set twice.
-		Interceptors: []interceptor.ClientInterceptor{obs.TraceStarts(tracing)},
-	})
+
+	temporalClient, err := dialTemporal(cfg, log)
 	if err != nil {
-		return fmt.Errorf("temporal: %w", err)
+		return err
 	}
 	stop.RegisterFnErr(func(context.Context) error { temporalClient.Close(); return nil })
 
@@ -158,32 +156,6 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 			}
 		}
 	}()
-
-	// The server observes its OWN records. It exports through its own
-	// door — the door IS the collector, so the signals of a system
-	// record travel the same path, carry the same attributes and land
-	// in the same backends as a run's. Without this, dimensions 3-5 of
-	// every system entity are empty by construction while looking like
-	// a feature that simply has no data yet.
-	if cfg.OtelLogs != "" || cfg.OtelTraces != "" {
-		// The server's own signals live where the server lives: the
-		// SYSTEM namespace. A record's activities still land in their
-		// OWN namespace — the obs point attribute from the activity
-		// context overrides this resource-level default.
-		shutdownObs, oerr := obs.Setup(ctx, obs.Config{
-			Endpoint:  loopbackDoor(cfg.Listen),
-			Token:     firstAdminToken(cfg),
-			Insecure:  true,
-			Namespace: nsflow.SystemNamespace,
-			Role:      "server",
-		})
-		if oerr != nil {
-			log.Warn("server telemetry not wired", xlog.Err(oerr))
-		} else {
-			stop.RegisterFnErr(shutdownObs)
-			log.Info("server telemetry wired", xlog.String("door", loopbackDoor(cfg.Listen)))
-		}
-	}
 
 	// The source-first contour: server-side builds on the same docker
 	// host the managed contour drives. Best effort — no docker, no
@@ -560,6 +532,52 @@ func loopbackDoor(listen string) string {
 		return listen
 	}
 	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// wireOwnTelemetry makes the server observe its OWN records. It exports
+// through its own door — the door IS the collector, so the signals of a
+// system record travel the same path, carry the same attributes and land
+// in the same backends as a run's. Without this, dimensions 3-5 of every
+// system entity are empty by construction while looking like a feature
+// that simply has no data yet. The server's own signals live where the
+// server lives, the SYSTEM namespace; a record's activities still land in
+// their OWN namespace — the obs point attribute from the activity context
+// overrides this resource-level default. Without a logs or traces backend
+// nothing is wired and the shutdown is nil.
+func wireOwnTelemetry(ctx context.Context, cfg config.Config) (func(context.Context) error, error) {
+	if cfg.OtelLogs == "" && cfg.OtelTraces == "" {
+		return nil, nil
+	}
+	return obs.Setup(ctx, obs.Config{
+		Endpoint:  loopbackDoor(cfg.Listen),
+		Token:     firstAdminToken(cfg),
+		Insecure:  true,
+		Namespace: nsflow.SystemNamespace,
+		Role:      "server",
+	})
+}
+
+// dialTemporal connects to Temporal with a client that carries the trace
+// into the workflows it STARTS: a record the server starts from an
+// activity continues that activity's trace, while the describe polls and
+// the signals open no span and a parent is never set twice. Dial only
+// after wireOwnTelemetry — the tracing interceptor binds to the tracer
+// provider present when it is created.
+func dialTemporal(cfg config.Config, log *xlog.Logger) (client.Client, error) {
+	tracing, err := temporalotel.NewTracingInterceptor(temporalotel.TracerOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("tracing interceptor: %w", err)
+	}
+	c, err := client.Dial(client.Options{
+		HostPort:     cfg.TemporalHostPort,
+		Namespace:    cfg.TemporalNamespace,
+		Logger:       logging.Temporal(log),
+		Interceptors: []interceptor.ClientInterceptor{obs.TraceStarts(tracing)},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("temporal: %w", err)
+	}
+	return c, nil
 }
 
 // firstAdminToken is the credential the server presents to itself; the
