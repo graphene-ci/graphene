@@ -65,6 +65,9 @@ import (
 	workerplanev1 "github.com/graphene-ci/pipeline/pkg/proto/workerplane/v1"
 )
 
+// finalExport bounds the telemetry shipped on the way out.
+const finalExport = 2 * time.Second
+
 // Run assembles the server from config and serves until ctx ends.
 func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	stop := xshutdown.New(ctx,
@@ -76,10 +79,13 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	// provider, every Temporal client of this server included (also the
 	// ones the namespaces dial later), binds to the provider present at
 	// its creation.
-	if shutdownObs, oerr := wireOwnTelemetry(ctx, cfg); oerr != nil {
+	var shutdownObs func(context.Context) error
+	if shutdown, oerr := wireOwnTelemetry(ctx, cfg); oerr != nil {
 		log.Warn("server telemetry not wired", xlog.Err(oerr))
-	} else if shutdownObs != nil {
-		stop.RegisterFnErr(shutdownObs)
+	} else if shutdown != nil {
+		// Kept for the stop, and shut there by hand: it ships through the
+		// server's own door, so it must run while that door is open.
+		shutdownObs = shutdown
 		log.Info("server telemetry wired", xlog.String("door", loopbackDoor(cfg.Listen)))
 	}
 
@@ -520,17 +526,34 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	case err := <-fatal:
 		cause = err
 	}
+	// What the server has not shipped yet goes out first: its door is
+	// the only road out. The export is bounded — a stop waits for no
+	// collector — and after it the door is worth nothing to telemetry.
+	if shutdownObs != nil {
+		flushCtx, cancel := context.WithTimeout(context.Background(), finalExport)
+		if err := shutdownObs(flushCtx); err != nil {
+			log.Warn("telemetry not shipped on the way out", xlog.Err(err))
+		}
+		cancel()
+	}
 	// The door must close BEFORE Stop drains: the Serve goroutines are
-	// tracked and only return when their server stops.
+	// tracked and only return when their server stops. It closes hard —
+	// every stream and long poll is cut, none waits for its client: a
+	// session cannot be handed to the process that follows, and a
+	// graceful HTTP shutdown would sit out its whole budget on the
+	// executors' long polls, which never turn idle. The server is one
+	// pod by design, so for as long as it stops nothing reaches
+	// anything: the stop is the price of every restart.
+	began := time.Now()
 	closing.Store(true)
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	_ = httpServer.Shutdown(shutdownCtx)
-	cancel()
+	_ = httpServer.Close()
 	grpcServer.Stop()
 	_ = rootListener.Close()
+	door := time.Since(began)
 	if err := stop.Stop(); err != nil {
 		return errors.Join(cause, err)
 	}
+	log.Info("stopped", xlog.Duration("door_closed_in", door), xlog.Duration("drained_in", time.Since(began)-door))
 	return cause
 }
 
