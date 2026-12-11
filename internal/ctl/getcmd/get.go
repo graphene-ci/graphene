@@ -409,7 +409,7 @@ func RunList(ctx context.Context, f *cmdutil.Factory, status string, labels map[
 		return nil
 	}
 	if len(msg.GetResources()) == 0 {
-		fmt.Fprintln(os.Stderr, "No runs found.")
+		fmt.Fprintln(os.Stderr, noRuns(d.CC.Namespace))
 		return nil
 	}
 	table := ui.NewTable("RUN", "PIPELINE", "STATUS", "STARTED", "TOOK", "LABELS").Right(3, 4).Flex(5)
@@ -418,4 +418,14 @@ func RunList(ctx context.Context, f *cmdutil.Factory, status string, labels map[
 			cmdutil.Age(r.GetStartedAt())+" ago", cmdutil.Took(r.GetStartedAt(), r.GetFinishedAt()), ui.Dim(labelsOf(r)))
 	}
 	return table.Render(cmdutil.Out, ui.Width())
+}
+
+// noRuns is the answer of an empty `run list`. It names the namespace:
+// a list reads one namespace, and "no runs found" in default was read
+// once as "no runs anywhere" while another namespace was busy.
+func noRuns(namespace string) string {
+	if namespace == "" {
+		return "No runs found."
+	}
+	return fmt.Sprintf("No runs found in namespace %q.", namespace)
 }
