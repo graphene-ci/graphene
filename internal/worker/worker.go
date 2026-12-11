@@ -1190,7 +1190,7 @@ func (s *Worker) transferResource(ctx context.Context, req wire.TransferResource
 	if errors.Is(err, ErrStandMissing) {
 		return temporal.NewNonRetryableApplicationError(err.Error(), "stand_missing", err)
 	}
-	return finalTransferRefusal(err)
+	return finalTransferRefusal(err, string(req.Resource), string(req.NewOwner))
 }
 
 // CodeTransferRefused names a transfer Temporal refused for good: the
@@ -1205,8 +1205,10 @@ var closedTarget = regexp.MustCompile(`already completed|not running|is closed`)
 // A closed target or a malformed request answers the same on every
 // retry: retried, it kept finished runs open for hours while their
 // machines stayed up. Transport trouble stays retryable, and so does a
-// precondition that does not say the target is gone.
-func finalTransferRefusal(err error) error {
+// precondition that does not say the target is gone. The refusal names
+// the transfer — Temporal's own words name only the cause, and a run
+// that ends with it must say which transfer was refused.
+func finalTransferRefusal(err error, resource, owner string) error {
 	var (
 		notFound     *serviceerror.NotFound
 		precondition *serviceerror.FailedPrecondition
@@ -1218,7 +1220,8 @@ func finalTransferRefusal(err error) error {
 		return err
 	case errors.As(err, &notFound), errors.As(err, &invalid), errors.As(err, &forbidden),
 		errors.As(err, &precondition) && closedTarget.MatchString(precondition.Message):
-		return temporal.NewNonRetryableApplicationError(err.Error(), CodeTransferRefused, err)
+		return temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("%s: %s to %s: %v", CodeTransferRefused, resource, owner, err), CodeTransferRefused, err)
 	}
 	return err
 }

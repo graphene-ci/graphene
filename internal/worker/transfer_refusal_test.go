@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +38,7 @@ func TestTransferRefusalIsFinal(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			got := finalTransferRefusal(c.err)
+			got := finalTransferRefusal(c.err, "test.vm/db", "run/owner")
 			if c.code == "" {
 				require.ErrorIs(t, got, c.err)
 				return
@@ -63,4 +64,7 @@ func TestTransferActivityRefusesFinally(t *testing.T) {
 	_, err := env.ExecuteActivity(w.transferResource, wire.TransferResourceRequest{Resource: "test.vm/db", NewOwner: "run/owner", From: "run/source"})
 	var app *temporal.ApplicationError
 	require.True(t, errors.As(err, &app) && app.Type() == CodeTransferRefused && app.NonRetryable(), "err = %v", err)
+	// The text carries what a run's failure is read from: the code and
+	// the transfer, not only Temporal's cause.
+	require.True(t, strings.HasPrefix(app.Error(), "transfer_refused: test.vm/db to run/owner: workflow execution already completed"), app.Error())
 }
