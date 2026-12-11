@@ -242,6 +242,19 @@ func TestFullContour(t *testing.T) {
 	// start span is its root — and the run worker continued that trace.
 	traces.awaitTrace(t, "e2e")
 
+	// Deleting a run that is over finishes what it left behind instead of
+	// refusing: a run whose teardown hung could once never be ended
+	// through the API.
+	if resp := doJSON(ctx, t, http.MethodPost,
+		"http://"+doorAddr+"/graphene.management.v1.ResourcesAPI/Delete", adminToken,
+		[]byte(`{"ref":"run/`+runId+`"}`)); resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("delete the finished run: %s: %s", resp.Status, raw)
+	} else {
+		_ = resp.Body.Close()
+	}
+
 	// A service account's issued token reaches the registry door through
 	// its bindings, like every API door: developer in "default" may push
 	// default's images, not another namespace's; a token nobody issued

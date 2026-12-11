@@ -99,3 +99,75 @@ func TestOIDCVerify(t *testing.T) {
 		t.Fatal("an unsigned token must be refused")
 	}
 }
+
+// Past its deadline a run's token is only as alive as its run: the
+// worker of a run that outlives the deadline goes on polling, a run
+// that is over takes the token with it, and no other role gets a second
+// life.
+func TestRunTokenOutlivesItsDeadlineWhileTheRunIsOpen(t *testing.T) {
+	t.Parallel()
+	run := authz.Subject{Kind: authz.SubjectServiceAccount, Name: "run/long-one"}
+	agent := authz.Subject{Kind: authz.SubjectServiceAccount, Name: "agent/edge-1"}
+	for _, c := range []struct {
+		name     string
+		open     bool
+		taught   bool
+		accepted bool
+	}{
+		{name: "nothing taught: the deadline stands"},
+		{name: "the run is over", taught: true},
+		{name: "the run is open", open: true, taught: true, accepted: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			m := NewMinter("k")
+			asks := 0
+			if c.taught {
+				m.WithRunAlive(func(runId string) bool {
+					asks++
+					return runId == "long-one" && c.open
+				})
+			}
+			runToken, err := m.Mint(run, "ns", string(RoleRun), -time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agentToken, err := m.Mint(agent, "ns", string(RoleAgent), -time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity, role, ok := m.Verify(runToken)
+			if ok != c.accepted {
+				t.Fatalf("run token accepted = %v, want %v", ok, c.accepted)
+			}
+			if ok && (identity.Subject != run || identity.Namespace != "ns" || role != string(RoleRun)) {
+				t.Fatalf("verified as %+v %q", identity, role)
+			}
+			if _, _, ok := m.Verify(agentToken); ok {
+				t.Fatal("an agent's expired token was accepted")
+			}
+			// An answer is remembered: the second look asks nothing.
+			m.Verify(runToken)
+			want := 0
+			if c.taught {
+				want = 1
+			}
+			if asks != want {
+				t.Fatalf("asked %d times, want %d", asks, want)
+			}
+		})
+	}
+}
+
+// Within its deadline a token needs no run to be open.
+func TestLiveRunTokenNeedsNoRun(t *testing.T) {
+	t.Parallel()
+	m := NewMinter("k").WithRunAlive(func(string) bool { return false })
+	token, err := m.Mint(authz.Subject{Kind: authz.SubjectServiceAccount, Name: "run/x"}, "ns", string(RoleRun), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := m.Verify(token); !ok {
+		t.Fatal("a live run token was refused because its run is not open")
+	}
+}

@@ -913,8 +913,8 @@ func (m *Management) Delete(ctx context.Context, creq *connect.Request[managemen
 	// resources down on the way out (guaranteed teardown), so cascading
 	// them from here would race its own cleanup.
 	if runId, ok := strings.CutPrefix(req.GetRef(), "run/"); ok {
-		if err := b.Client.CancelWorkflow(ctx, "run/"+runId, ""); err != nil {
-			return nil, temporalStatus(err, codes.FailedPrecondition)
+		if err := deleteRun(ctx, b, runId); err != nil {
+			return nil, err
 		}
 		return connect.NewResponse(&managementv1.DeleteResponse{}), nil
 	}
@@ -925,6 +925,26 @@ func (m *Management) Delete(ctx context.Context, creq *connect.Request[managemen
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	return connect.NewResponse(&managementv1.DeleteResponse{}), nil
+}
+
+// deleteRun ends a run. A running one is cancelled and tears its own
+// resources down on the way out; one that is over — completed, failed,
+// terminated by hand — cannot be, and what it left behind is taken down
+// from here: the cascade walks a run's closed records too. Until it did,
+// a run whose teardown had hung could never be finished through the API.
+func deleteRun(ctx context.Context, b *nsbundle.Bundle, runId string) error {
+	if err := b.Client.CancelWorkflow(ctx, "run/"+runId, ""); err == nil {
+		return nil
+	} else {
+		var notFound *serviceerror.NotFound
+		if !errors.As(err, &notFound) {
+			return temporalStatus(err, codes.FailedPrecondition)
+		}
+	}
+	if err := b.Worker.CascadeDelete(ctx, ref.RunOwner(id.RunId(runId))); err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+	return nil
 }
 
 // Transfer gives the resource to a new owner.

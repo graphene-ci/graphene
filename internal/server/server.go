@@ -27,6 +27,7 @@ import (
 	grpcprobe "github.com/gopherex/xprobe/pkg/transport/grpc"
 	"github.com/gopherex/xshutdown"
 	"github.com/soheilhy/cmux"
+	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
 	hv1 "google.golang.org/grpc/health/grpc_health_v1"
@@ -89,6 +90,16 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	stop.RegisterFnErr(func(context.Context) error { temporalClient.Close(); return nil })
 
 	minter := auth.NewMinter(cfg.SigningKey)
+	// A run's token outlives its deadline while its run is open. The run
+	// is where Temporal says it is: the first workers of a day-long run
+	// lost their token at midnight and polled a closed door until the
+	// server was restarted.
+	minter.WithRunAlive(func(runId string) bool {
+		ctx, cancel := context.WithTimeout(stop.Context(), runAliveTimeout)
+		defer cancel()
+		d, err := temporalClient.DescribeWorkflowExecution(ctx, "run/"+runId, "")
+		return err == nil && d.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING
+	})
 	authn := auth.New(cfg.Tokens).WithMinter(minter)
 	registry := agents.New(cfg.AgentHeartbeat, log.With(xlog.String("component", "agents")))
 	// A minted agent credential renews over the live session.
@@ -673,6 +684,10 @@ if [ ! -x /usr/local/bin/graphene-agent ]; then
   fi
   tmp=$(mktemp /usr/local/bin/.graphene-agent.XXXXXX)
   trap 'rm -f "$tmp"' 0
+  # The server can be restarting while the machine boots: a short burst
+  # of retries left that machine without an agent for good, and the run
+  # waiting for it until its own connect timeout.
+  deadline=$(($(date +%%s) + %d))
   attempt=0
   while :; do
     attempt=$((attempt + 1))
@@ -688,11 +703,11 @@ if [ ! -x /usr/local/bin/graphene-agent ]; then
       trap - 0
       break
     fi
-    if [ "$attempt" -ge 10 ]; then
-      echo "agent download failed after $attempt attempts" >&2
+    if [ "$(date +%%s)" -ge "$deadline" ]; then
+      echo "agent download failed after $attempt attempts: the server stayed unreachable" >&2
       exit 1
     fi
-    sleep 2
+    sleep 5
   done
 fi
 # runc is required before the agent can advertise an executable machine.
@@ -754,10 +769,15 @@ UNIT
 else
   echo "no systemd: start /usr/local/bin/graphene-agent with /etc/graphene-agent/env yourself" >&2
 fi
-`, cfg.External, token, agentId, cfg.External, !cfg.ExternalTLS, scheme, cfg.External, token)
+`, cfg.External, token, agentId, cfg.External, !cfg.ExternalTLS, scheme, cfg.External, token, installWindowSeconds)
 		return strings.ReplaceAll(script, "%AGENT_ID%", string(agentId)), nil
 	}
 }
+
+// installWindowSeconds is how long the install keeps trying to download
+// the agent: within the agent record's connect timeout (ten minutes),
+// with the margin a machine needs to boot first.
+const installWindowSeconds = 7 * 60
 
 // agentBinaryFile is where the served agent binary lives in the image
 // (the same file httpapi serves at /agent/binary).
@@ -777,8 +797,13 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// runTokenLife bounds a run token: longer than the slowest pipeline,
-// shorter than anything worth stealing.
+// runAliveTimeout bounds one look at whether a run is open, made for a
+// run token past its deadline and remembered for a moment.
+const runAliveTimeout = 5 * time.Second
+
+// runTokenLife bounds a run token for a run that ends: shorter than
+// anything worth stealing. A run still open at the deadline keeps its
+// token until it closes.
 const runTokenLife = 24 * time.Hour
 
 // buildTokenLife bounds a materialization's registry token: a build is

@@ -1,0 +1,106 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	entity "github.com/graphene-ci/temporal-entity/pkg/entity"
+	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
+
+	artifactflow "github.com/graphene-ci/pipeline/pkg/flow/artifact"
+	"github.com/graphene-ci/pipeline/pkg/id"
+	"github.com/graphene-ci/pipeline/pkg/pipeline"
+	"github.com/graphene-ci/pipeline/pkg/ref"
+)
+
+// artifactClient answers as the artifact record would: its stored spec
+// and phase, or nothing. It counts the starts it is asked for.
+type artifactClient struct {
+	client.Client
+	phase  entity.Phase
+	stored pipeline.ArtifactSpec
+	starts int
+}
+
+type described struct {
+	out entity.DescribeOut[pipeline.ArtifactSpec, artifactflow.State]
+}
+
+func (described) HasValue() bool { return true }
+
+func (d described) Get(ptr any) error {
+	raw, err := json.Marshal(d.out)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, ptr)
+}
+
+func (c *artifactClient) QueryWorkflow(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
+	if c.phase == "" {
+		return nil, serviceerror.NewNotFound("no such record")
+	}
+	return described{out: entity.DescribeOut[pipeline.ArtifactSpec, artifactflow.State]{Phase: c.phase, Spec: c.stored}}, nil
+}
+
+// ExecuteWorkflow is the start: created or attached, the record then
+// holds the bytes this test declares.
+func (c *artifactClient) ExecuteWorkflow(context.Context, client.StartWorkflowOptions, any, ...any) (client.WorkflowRun, error) {
+	c.starts++
+	c.phase, c.stored = entity.PhaseReady, pipeline.ArtifactSpec{Blob: first}
+	return nil, nil
+}
+
+var (
+	first  = ref.BlobRef{Location: "blobs/first", Digest: "sha256:first"}
+	second = ref.BlobRef{Location: "blobs/second", Digest: "sha256:second"}
+)
+
+// An artifact declared again attaches to the live record of that name.
+// With the same bytes that is the same artifact; with other bytes it is
+// refused, because the record would answer with the old ones.
+func TestDeclareArtifactKeepsItsBytes(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		phase   entity.Phase
+		stored  ref.BlobRef
+		starts  int
+		refused bool
+	}{
+		{name: "no record yet", starts: 1},
+		{name: "the same bytes again", phase: entity.PhaseReady, stored: first, starts: 1},
+		{name: "still being verified", phase: entity.PhaseCreating, stored: first, starts: 1},
+		{name: "other bytes", phase: entity.PhaseReady, stored: second, refused: true},
+		{name: "other bytes while verifying", phase: entity.PhaseCreating, stored: second, refused: true},
+		{name: "the record is gone: a new one", phase: entity.PhaseDeleted, stored: second, starts: 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.SetTestTimeout(5 * time.Second)
+			cl := &artifactClient{phase: c.phase, stored: pipeline.ArtifactSpec{Blob: c.stored}}
+			w := &Worker{deps: Deps{Client: cl}, artifactDef: artifactflow.Definition()}
+			env.RegisterActivity(w.declareArtifact)
+			_, err := env.ExecuteActivity(w.declareArtifact, id.ArtifactId("report-main"), pipeline.ArtifactSpec{Blob: first})
+			if !c.refused {
+				require.NoError(t, err)
+				require.Equal(t, c.starts, cl.starts, "starts asked of Temporal")
+				return
+			}
+			var app *temporal.ApplicationError
+			require.True(t, errors.As(err, &app) && app.Type() == pipeline.CodeSpecMismatch && app.NonRetryable(), "err = %v", err)
+			require.Zero(t, cl.starts, "a refused redeclaration reached Temporal")
+		})
+	}
+}

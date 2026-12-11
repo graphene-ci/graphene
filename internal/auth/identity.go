@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/graphene-ci/graphene/internal/authz"
@@ -20,10 +21,58 @@ import (
 
 // Minter issues and verifies the SHORT-LIVED tokens of runs and
 // agents. They are signed, not stored: verification needs no lookup,
-// and a token dies with its deadline (a run's token also dies with the
-// run, which the door checks separately).
+// and a token dies with its deadline — a run's past it only while its
+// run is still open, which the door checks.
 type Minter struct {
 	key []byte
+	// runAlive answers whether a run is still open. It is what keeps a
+	// run's token valid past its deadline: the worker of a run that
+	// outlives the deadline must go on polling, and a run that is over
+	// takes its token with it.
+	runAlive func(runId string) bool
+	aliveMu  sync.Mutex
+	alive    map[string]aliveAnswer
+}
+
+// aliveAnswer is one remembered answer about a run.
+type aliveAnswer struct {
+	open bool
+	at   time.Time
+}
+
+// aliveMemory is how long an answer stands: presenting a token on every
+// poll is the busiest thing a worker does.
+const aliveMemory = 15 * time.Second
+
+// WithRunAlive teaches the minter how to tell an open run.
+func (m *Minter) WithRunAlive(alive func(runId string) bool) *Minter {
+	m.runAlive = alive
+	return m
+}
+
+// runOpen is the alive check, remembered for a moment. A minter that was
+// taught nothing, or never asked, says no run is open.
+func (m *Minter) runOpen(runId string) bool {
+	if m.runAlive == nil {
+		return false
+	}
+	m.aliveMu.Lock()
+	if a, ok := m.alive[runId]; ok && time.Since(a.at) < aliveMemory {
+		m.aliveMu.Unlock()
+		return a.open
+	}
+	m.aliveMu.Unlock()
+	open := m.runAlive(runId)
+	m.aliveMu.Lock()
+	if len(m.alive) >= 1<<10 {
+		clear(m.alive) // bounded: a long-lived server sees many runs
+	}
+	if m.alive == nil {
+		m.alive = map[string]aliveAnswer{}
+	}
+	m.alive[runId] = aliveAnswer{open: open, at: time.Now()}
+	m.aliveMu.Unlock()
+	return open
 }
 
 // NewMinter builds the minter over the installation's signing key.
@@ -102,12 +151,16 @@ func (m *Minter) Verify(token string) (authz.Identity, string, bool) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return authz.Identity{}, "", false
 	}
-	if time.Now().Unix() > p.Exp {
-		return authz.Identity{}, "", false
-	}
 	sub, err := authz.ParseSubject(p.Sub)
 	if err != nil {
 		return authz.Identity{}, "", false
+	}
+	if time.Now().Unix() > p.Exp {
+		// Past its deadline a run's token is only as alive as its run.
+		runId, isRun := strings.CutPrefix(sub.Name, "run/")
+		if p.Role != string(RoleRun) || sub.Kind != authz.SubjectServiceAccount || !isRun || !m.runOpen(runId) {
+			return authz.Identity{}, "", false
+		}
 	}
 	return authz.Identity{Subject: sub, Namespace: p.Ns}, p.Role, true
 }

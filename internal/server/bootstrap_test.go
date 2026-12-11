@@ -106,10 +106,17 @@ func TestBootstrapRetriesBinaryDownload(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				// A fake clock: every call to date advances it by 100
+				// seconds, so the download window passes in a few calls.
+				clock := filepath.Join(root, "clock")
+				date := "#!/bin/sh\nn=$(cat \"$FAKE_CLOCK\" 2>/dev/null || echo 0)\nn=$((n + 100))\necho \"$n\" > \"$FAKE_CLOCK\"\necho \"$n\"\n"
+				if err = os.WriteFile(filepath.Join(bin, "date"), []byte(date), 0700); err != nil { //nolint:gosec // Executable test stub inside t.TempDir.
+					t.Fatal(err)
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				cmd := exec.CommandContext(ctx, "/bin/sh")
-				cmd.Env = append(os.Environ(), "PATH="+bin)
+				cmd.Env = append(os.Environ(), "PATH="+bin, "FAKE_CLOCK="+clock)
 				cmd.Stdin = strings.NewReader(script)
 				output, err := cmd.CombinedOutput()
 				if success {
@@ -131,7 +138,9 @@ func TestBootstrapRetriesBinaryDownload(t *testing.T) {
 					if err == nil {
 						t.Fatal("bootstrap succeeded after failed downloads")
 					}
-					if attempts.Load() != 10 {
+					// Seven minutes at 100 seconds per clock call: the window
+					// closes on the fifth check, after five downloads.
+					if attempts.Load() != 5 {
 						t.Fatalf("attempts: %d", attempts.Load())
 					}
 					if _, err = os.Stat(binary); !os.IsNotExist(err) {

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"github.com/gopherex/xlog"
 	"io"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -127,6 +129,10 @@ type Worker struct {
 	// kinds is what this installation knows how to declare and command
 	// — the vocabulary a generic Apply and a UI both read.
 	kinds map[string]*kindEntry
+
+	// burialGrace shortens the grace an unserved record is given in a
+	// test; zero is the production value.
+	burialGrace time.Duration
 
 	startRun RunStarter
 	// ensureHost brings a run-queue worker container up — the managed
@@ -1069,6 +1075,15 @@ func (s *Worker) attachAgent(ctx context.Context, agentId id.AgentId, needs []wi
 	}
 }
 
+// artifactBytes is what an artifact IS on the wire: its blob and type.
+// The owner and the labels are the record's circumstances, not its content.
+func artifactBytes(spec pipeline.ArtifactSpec) any {
+	return struct {
+		Blob      ref.BlobRef `json:"blob"`
+		MediaType string      `json:"mediaType,omitempty"`
+	}{spec.Blob, spec.MediaType}
+}
+
 // attachArtifact recognizes an EXISTING artifact.
 func (s *Worker) attachArtifact(ctx context.Context, artifactId id.ArtifactId) (pipeline.ArtifactState, error) {
 	ctx = obs.WithEntity(ctx, "artifact/"+string(artifactId))
@@ -1175,7 +1190,44 @@ func (s *Worker) transferResource(ctx context.Context, req wire.TransferResource
 	if errors.Is(err, ErrStandMissing) {
 		return temporal.NewNonRetryableApplicationError(err.Error(), "stand_missing", err)
 	}
+	return finalTransferRefusal(err)
+}
+
+// CodeTransferRefused names a transfer Temporal refused for good: the
+// target closed, the request malformed, the transition forbidden.
+const CodeTransferRefused = "transfer_refused"
+
+// closedTarget is Temporal's wording for a precondition that no retry
+// changes: the workflow the transfer was aimed at is over.
+var closedTarget = regexp.MustCompile(`already completed|not running|is closed`)
+
+// finalTransferRefusal makes Temporal's own refusal of a transfer final.
+// A closed target or a malformed request answers the same on every
+// retry: retried, it kept finished runs open for hours while their
+// machines stayed up. Transport trouble stays retryable, and so does a
+// precondition that does not say the target is gone.
+func finalTransferRefusal(err error) error {
+	var (
+		notFound     *serviceerror.NotFound
+		precondition *serviceerror.FailedPrecondition
+		invalid      *serviceerror.InvalidArgument
+		forbidden    *serviceerror.PermissionDenied
+	)
+	switch {
+	case err == nil, finalAlready(err):
+		return err
+	case errors.As(err, &notFound), errors.As(err, &invalid), errors.As(err, &forbidden),
+		errors.As(err, &precondition) && closedTarget.MatchString(precondition.Message):
+		return temporal.NewNonRetryableApplicationError(err.Error(), CodeTransferRefused, err)
+	}
 	return err
+}
+
+// finalAlready reports an error Temporal already treats as final: an
+// entity's own non-retryable refusal.
+func finalAlready(err error) bool {
+	var app *temporal.ApplicationError
+	return errors.As(err, &app) && app.NonRetryable()
 }
 
 // ErrStandMissing refuses a transfer onto a stand that was never applied:
@@ -1380,6 +1432,15 @@ func (s *Worker) declareArtifact(ctx context.Context, artifactId id.ArtifactId, 
 	if err != nil {
 		return pipeline.ArtifactState{}, err
 	}
+	// A live record of that name keeps the blob it was made with: the
+	// start below would only attach to it and answer with the old bytes.
+	// An artifact declared again with other ones is refused, never swapped.
+	if existing, err := artifacts.Describe(ctx, rid); err == nil &&
+		(existing.Phase == entity.PhaseReady || existing.Phase == entity.PhaseCreating) {
+		if err := pipeline.CheckRedeclare("artifact", string(artifactId), artifactBytes(existing.Spec), artifactBytes(spec)); err != nil {
+			return pipeline.ArtifactState{}, err
+		}
+	}
 	if _, err := artifacts.CreateOrAttach(ctx, rid, spec, entclient.WithLabels(labels)); err != nil {
 		return pipeline.ArtifactState{}, err
 	}
@@ -1419,6 +1480,14 @@ func (s *Worker) CascadeDelete(ctx context.Context, owner ref.OwnerRef) error {
 // DeleteOne deletes one resource by its workflow id and waits for it to
 // close.
 func (s *Worker) DeleteOne(ctx context.Context, workflowId string) error {
+	// An agent takes its machine's queues with it: whatever still runs
+	// there, whoever owns it, is deleted while the machine can still be
+	// served — once the record is gone nothing can reach its executor.
+	if agentId, ok := strings.CutPrefix(workflowId, "agent/"); ok {
+		if err := s.drainMachine(ctx, id.AgentId(agentId)); err != nil {
+			return err
+		}
+	}
 	if err := s.deps.Client.SignalWorkflow(ctx, workflowId, "", entity.DeleteSignalName, nil); err != nil {
 		// A record that is already gone IS deleted. Teardown has to be
 		// idempotent: a stand whose holding vanished some other way
@@ -1429,8 +1498,59 @@ func (s *Worker) DeleteOne(ctx context.Context, workflowId string) error {
 		}
 		return err
 	}
-	return awaitClosed(ctx, s.deps.Client, workflowId)
+	return s.awaitClosed(ctx, workflowId)
 }
+
+// drainMachine deletes every entity record still running on a machine's
+// queues, whoever owns it. It runs before the agent's own record goes:
+// while the agent is alive its executor can still take down what those
+// records made; after it nothing can, and a record nobody serves never
+// closes — it held every teardown that waited on it, forever. Each
+// record goes down with its own subtree first.
+func (s *Worker) drainMachine(ctx context.Context, agentId id.AgentId) error {
+	records, err := s.machineRecords(ctx, agentId)
+	if err != nil {
+		return err
+	}
+	walk := &cascadeWalk{seen: map[string]bool{}}
+	var errs []error
+	for _, record := range records {
+		if err := s.cascadeOne(ctx, walk, record, false); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// machineRecords lists the running entity records whose queue is one of
+// the agent's: agent/<agent>/…, for any run.
+func (s *Worker) machineRecords(ctx context.Context, agentId id.AgentId) ([]string, error) {
+	prefix := "agent/" + string(agentId) + "/"
+	var out []string
+	var nextPage []byte
+	for {
+		resp, err := s.deps.Client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+			Query:         runningEntities,
+			NextPageToken: nextPage,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list what runs on agent %s: %w", agentId, err)
+		}
+		for _, info := range resp.GetExecutions() {
+			if strings.HasPrefix(info.GetTaskQueue(), prefix) {
+				out = append(out, info.GetExecution().GetWorkflowId())
+			}
+		}
+		nextPage = resp.GetNextPageToken()
+		if len(nextPage) == 0 {
+			return out, nil
+		}
+	}
+}
+
+// runningEntities is the visibility query for the entity records that
+// are open right now.
+const runningEntities = "ExecutionStatus = 'Running' AND EntityKind IS NOT NULL"
 
 // alreadyGone reports whether an error means "there is nothing there
 // any more" — a finished or never-existing execution.
@@ -1688,12 +1808,33 @@ func cutPrefix(s, prefix string) (string, bool) {
 	return "", false
 }
 
+// burialGrace is how long a record's queue may go unserved before its
+// teardown is given up: executors are brought back every ten seconds,
+// so a queue nobody polls for this long belongs to a machine that went
+// away, or to a worker that cannot come up.
+const burialGrace = 5 * time.Minute
+
+// pollerFreshness is how recent a poller's last access must be to count
+// as serving: Temporal remembers a poller for a while after it stopped.
+const pollerFreshness = time.Minute
+
 // awaitClosed polls until the workflow execution is no longer running.
 // The finalize semantics live in the entity itself; a closed workflow
 // means the lifecycle — including teardown — has run its course.
-func awaitClosed(ctx context.Context, c client.Client, workflowID string) error {
+//
+// The wait is bounded by service, not by time: a record whose queue no
+// worker has polled for the burial grace is buried — terminated, with
+// the reason on it — because nothing that waits on it would ever end
+// otherwise. A record that is served is waited for as long as it takes.
+func (s *Worker) awaitClosed(ctx context.Context, workflowId string) error {
+	grace, tick := s.burialWait(), s.burialTick()
+	var (
+		queue    string        // the record's queue, once known
+		unserved time.Time     // since when no worker polled it
+		since    time.Duration // since the queue was last looked at
+	)
 	for {
-		d, err := c.DescribeWorkflowExecution(ctx, workflowID, "")
+		d, err := s.deps.Client.DescribeWorkflowExecution(ctx, workflowId, "")
 		if err != nil {
 			return nil // not found: already gone
 		}
@@ -1701,14 +1842,70 @@ func awaitClosed(ctx context.Context, c client.Client, workflowID string) error 
 			return nil
 		}
 		if activity.IsActivity(ctx) {
-			activity.RecordHeartbeat(ctx, "awaiting teardown of "+workflowID)
+			activity.RecordHeartbeat(ctx, "awaiting teardown of "+workflowId)
+		}
+		if queue == "" {
+			queue = d.GetWorkflowExecutionInfo().GetTaskQueue()
+		}
+		since += tick
+		if queue != "" && queue != wire.ServerQueue && since >= grace/10 {
+			since = 0
+			served, err := s.deps.Client.DescribeTaskQueue(ctx, queue, enums.TASK_QUEUE_TYPE_WORKFLOW)
+			switch {
+			case err == nil && freshPoller(served.GetPollers()):
+				unserved = time.Time{}
+			case unserved.IsZero():
+				unserved = time.Now()
+			case time.Since(unserved) >= grace:
+				return s.bury(ctx, workflowId, queue, grace)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(tick):
 		}
 	}
+}
+
+// burialWait is the grace this worker gives an unserved record; a test
+// shortens it through the field.
+func (s *Worker) burialWait() time.Duration {
+	if s.burialGrace > 0 {
+		return s.burialGrace
+	}
+	return burialGrace
+}
+
+// burialTick is how often awaitClosed looks at the record again: a
+// second in production, a tenth of the grace when a test shortens it.
+func (s *Worker) burialTick() time.Duration {
+	return min(time.Second, max(s.burialWait()/10, 5*time.Millisecond))
+}
+
+// freshPoller reports whether any poller reached the queue recently.
+func freshPoller(pollers []*taskqueue.PollerInfo) bool {
+	for _, p := range pollers {
+		if time.Since(p.GetLastAccessTime().AsTime()) < pollerFreshness {
+			return true
+		}
+	}
+	return false
+}
+
+// bury closes a record nobody serves. What it made stays where it is —
+// on a machine that went away there is nothing left to remove — and the
+// record says why it ended, instead of holding every teardown that
+// waits on it.
+func (s *Worker) bury(ctx context.Context, workflowId, queue string, grace time.Duration) error {
+	reason := "buried: no worker polled " + queue + " for " + grace.String()
+	if err := s.deps.Client.TerminateWorkflow(ctx, workflowId, "", reason); err != nil && !alreadyGone(err) {
+		return fmt.Errorf("bury %s: %w", workflowId, err)
+	}
+	s.deps.Log.Warn("record buried: nothing served its queue",
+		xlog.String("record", workflowId), xlog.String("queue", queue))
+	obs.Error(obs.WithEntity(ctx, workflowId), "record buried: no worker served its queue", obs.Str("queue", queue))
+	return nil
 }
 
 // ensureContainer brings the (machine × run) worker container up on the
@@ -2031,7 +2228,7 @@ func (s *Worker) liveEntityQueues(ctx context.Context) (map[string]struct{}, err
 	var nextPage []byte
 	for {
 		resp, err := s.deps.Client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
-			Query:         "ExecutionStatus = 'Running' AND EntityKind IS NOT NULL",
+			Query:         runningEntities,
 			NextPageToken: nextPage,
 		})
 		if err != nil {
