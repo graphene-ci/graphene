@@ -14,6 +14,7 @@ package kindflow
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -81,8 +82,8 @@ type State struct {
 	// BroughtBy names the pipelines whose ACTIVE version brings this
 	// kind; system kinds keep it empty.
 	BroughtBy []string `json:"broughtBy,omitempty"`
-	// Records is the live record count of this kind, from the last
-	// audit tick.
+	// Records is the live record count of this kind as of the last
+	// audit: a manifest landing, a pipeline going, or the hourly tick.
 	Records   int    `json:"records"`
 	UpdatedAt string `json:"updatedAt,omitempty"`
 }
@@ -140,6 +141,17 @@ type Res struct {
 	BroughtBy []string `json:"broughtBy,omitempty"`
 }
 
+// AuditCmd asks for one audit now. A manifest landing and a pipeline
+// going send it, so the entry follows its bringers at once instead of
+// at the tick.
+type AuditCmd struct{}
+
+// Name is the command's wire identity.
+func (AuditCmd) Name() entity.CommandName { return "audit" }
+
+// Result binds the response type.
+func (AuditCmd) Result() Res { return Res{} }
+
 // AuditActivity keeps a brought entry honest: (AuditReq) -> AuditRes.
 // Served by the graphene worker — counting records and reading
 // pipeline manifests are side effects.
@@ -166,8 +178,13 @@ type AuditRes struct {
 	Records   int      `json:"records"`
 }
 
-// auditEvery is the controller's tick.
-const auditEvery = time.Minute
+// auditEvery is the safety net: how often an entry looks at its bringers
+// on its own. A change reaches it at once, by AuditCmd; the tick catches
+// what no change announced. The entry is long-lived and every
+// continue-as-new carries its whole description again, so the tick's
+// price is the tick's frequency: at a minute the dictionary of one
+// installation grew by gigabytes a month.
+const auditEvery = time.Hour
 
 // New builds the kind-record definition.
 func New() *entdefine.Definition[Spec, State] {
@@ -183,7 +200,7 @@ func New() *entdefine.Definition[Spec, State] {
 			st.UpdatedAt = workflow.Now(ctx).UTC().Format(time.RFC3339)
 			return st, nil
 		}),
-		entdefine.WithReconcileEvery[Spec, State](auditEvery, audit),
+		entdefine.WithReconcileEvery[Spec, State](auditEvery, auditTick),
 	)
 	ownership.Register(def, func(st *State) *ownership.State { return &st.State })
 
@@ -223,7 +240,27 @@ func New() *entdefine.Definition[Spec, State] {
 		st.UpdatedAt = workflow.Now(ctx).UTC().Format(time.RFC3339)
 		return Res{Origin: st.Origin, BroughtBy: st.BroughtBy}, nil
 	})
+	entdefine.Handle(def, func(ctx workflow.Context, ec *entdefine.Ctx[Spec, State], _ AuditCmd) (Res, error) {
+		if err := audit(ctx, ec); err != nil {
+			return Res{}, err
+		}
+		st := ec.State()
+		return Res{Origin: st.Origin, BroughtBy: st.BroughtBy}, nil
+	})
 	return def
+}
+
+// errAuditFailed marks the audit's own failure, which the tick
+// tolerates and the command answers.
+var errAuditFailed = errors.New("audit failed")
+
+// auditTick is the safety net's run of the audit: a failed one is not an
+// error — the entry keeps its last known state rather than dying.
+func auditTick(ctx workflow.Context, ec *entdefine.Ctx[Spec, State]) error {
+	if err := audit(ctx, ec); err != nil && !errors.Is(err, errAuditFailed) {
+		return err
+	}
+	return nil
 }
 
 // audit is the controller: refresh the record count, prune the
@@ -239,9 +276,9 @@ func audit(ctx workflow.Context, ec *entdefine.Ctx[Spec, State]) error {
 	var res AuditRes
 	if err := workflow.ExecuteActivity(actx, AuditActivity,
 		AuditReq{KindName: name, BroughtBy: st.BroughtBy}).Get(ctx, &res); err != nil {
-		// The audit is a health tick: a failed one leaves the entry as
-		// it stands rather than killing the record.
-		return nil //nolint:nilerr // deliberate: keep the last known state
+		// The state stays as it was: a count nobody could take is not
+		// zero, and a bringer nobody could read is not gone.
+		return fmt.Errorf("%w: %w", errAuditFailed, err)
 	}
 	st.Records = res.Records
 	if st.Origin == OriginBrought {

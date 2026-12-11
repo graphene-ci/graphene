@@ -4,13 +4,15 @@ package worker
 // kind/<name> record. The system's own kinds are declared here when
 // the namespace's worker starts; the kinds a pipeline brings are
 // reconciled in when a manifest lands, next to its triggers. The
-// entries police themselves — kindflow's audit tick calls back into
-// the activities below.
+// entries keep themselves honest by an audit — asked for by a manifest
+// landing and by a pipeline going, and run by kindflow's own tick as
+// the safety net — which calls back into the activities below.
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/graphene-ci/temporal-entity/pkg/entclient"
 	"github.com/graphene-ci/temporal-entity/pkg/entdefine"
@@ -74,7 +76,8 @@ func (s *Worker) KindInfos() []KindInfo {
 // reconcileKindRecords brings a manifest's kinds into the dictionary —
 // called next to the trigger reconcile whenever a manifest lands. Only
 // the fast half lives here; the slow half (pruning, self-removal) is
-// the entries' own audit tick.
+// the entries' own audit, asked for right after: a manifest may have
+// stopped naming a kind, and its entry must not wait for the tick.
 func (s *Worker) reconcileKindRecords(ctx context.Context, pipelineId string, names []string, decls []*manifestpb.KindDecl) error {
 	entries := entclient.Bind(s.kindDef, s.deps.Client, wire.ServerQueue)
 	declared := map[string]*manifestpb.KindDecl{}
@@ -116,6 +119,26 @@ func (s *Worker) reconcileKindRecords(ctx context.Context, pipelineId string, na
 			return fmt.Errorf("kind %s: %w", name, err)
 		}
 		if _, err := entclient.Exec(ctx, entries, rid, bring); err != nil {
+			return fmt.Errorf("kind %s: %w", name, err)
+		}
+	}
+	return s.auditDictionary(ctx)
+}
+
+// auditDictionary asks every brought entry for one audit now. The
+// system's own entries have no bringer to lose and are left alone.
+func (s *Worker) auditDictionary(ctx context.Context) error {
+	infos, err := s.entityInfos(ctx, fmt.Sprintf("%s = 'kind' AND ExecutionStatus = 'Running'", entdefine.SearchAttrKind.GetName()))
+	if err != nil {
+		return err
+	}
+	entries := entclient.Bind(s.kindDef, s.deps.Client, wire.ServerQueue)
+	for _, info := range infos {
+		name := strings.TrimPrefix(info.GetExecution().GetWorkflowId(), string(kindflow.Kind)+"/")
+		if _, system := s.kinds[name]; system {
+			continue
+		}
+		if _, err := entclient.Exec(ctx, entries, entity.ResourceID(name), kindflow.AuditCmd{}); err != nil && !alreadyGone(err) {
 			return fmt.Errorf("kind %s: %w", name, err)
 		}
 	}

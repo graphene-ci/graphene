@@ -1505,7 +1505,7 @@ func (s *Worker) DeleteOne(ctx context.Context, workflowId string) error {
 		return err
 	}
 	if !running {
-		return nil // already gone, or on its way out
+		return s.dictionaryAfter(ctx, workflowId) // already gone, or on its way out
 	}
 	if err := s.deps.Client.SignalWorkflow(ctx, workflowId, "", entity.DeleteSignalName, nil); err != nil {
 		// A record that is already gone IS deleted. Teardown has to be
@@ -1513,11 +1513,24 @@ func (s *Worker) DeleteOne(ctx context.Context, workflowId string) error {
 		// would otherwise retry forever and never finish deleting
 		// itself, taking the whole project's deletion with it.
 		if alreadyGone(err) {
-			return nil
+			return s.dictionaryAfter(ctx, workflowId)
 		}
 		return err
 	}
-	return s.awaitClosed(ctx, workflowId, runId)
+	if err := s.awaitClosed(ctx, workflowId, runId); err != nil {
+		return err
+	}
+	return s.dictionaryAfter(ctx, workflowId)
+}
+
+// dictionaryAfter asks the dictionary for one audit when what went is a
+// pipeline: the kinds it brought lost a bringer, and an entry nothing
+// brings and nothing of it lives removes itself only when told to look.
+func (s *Worker) dictionaryAfter(ctx context.Context, gone string) error {
+	if !strings.HasPrefix(gone, "pipeline/") {
+		return nil
+	}
+	return s.auditDictionary(ctx)
 }
 
 // runningRun is the run of the record that exists now, and whether it is
@@ -2296,11 +2309,17 @@ func (s *Worker) liveEntityQueues(ctx context.Context) (map[string]struct{}, err
 
 // runningEntityInfos lists the entity records that are open right now.
 func (s *Worker) runningEntityInfos(ctx context.Context) ([]*workflowpb.WorkflowExecutionInfo, error) {
+	return s.entityInfos(ctx, runningEntities)
+}
+
+// entityInfos lists every running record a visibility query names,
+// across its pages.
+func (s *Worker) entityInfos(ctx context.Context, query string) ([]*workflowpb.WorkflowExecutionInfo, error) {
 	var out []*workflowpb.WorkflowExecutionInfo
 	var nextPage []byte
 	for {
 		resp, err := s.deps.Client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
-			Query:         runningEntities,
+			Query:         query,
 			NextPageToken: nextPage,
 		})
 		if err != nil {
