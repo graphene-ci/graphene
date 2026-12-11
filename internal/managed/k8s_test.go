@@ -3,7 +3,13 @@ package managed
 import (
 	"testing"
 
+	"github.com/gopherex/xlog"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
+
+	"github.com/graphene-ci/pipeline/pkg/id"
 )
 
 func k8sTestRunner(t *testing.T, template string) *k8sRunner {
@@ -112,4 +118,45 @@ func envVal(env []corev1.EnvVar, name string) string {
 		}
 	}
 	return ""
+}
+
+// A run's worker scaled to nothing by hand left the run's records alive
+// with nobody to serve them. Ensure brings that worker back; a worker
+// that is up is left alone.
+func TestK8sEnsureRevivesAScaledDownWorker(t *testing.T) {
+	t.Parallel()
+	r := k8sTestRunner(t, "")
+	r.log = xlog.New(xlog.NopCore{})
+	r.clients = fake.NewClientset()
+	run := id.RunId("run-1")
+	if err := r.Start(t.Context(), run, "worker:test", "token"); err != nil {
+		t.Fatal(err)
+	}
+	if revived, err := r.Ensure(t.Context(), run, "worker:test", "token"); err != nil || revived {
+		t.Fatalf("ensure a worker that is up: revived=%v err=%v", revived, err)
+	}
+	deployments := r.clients.AppsV1().Deployments(r.cfg.PodNamespace)
+	dep, err := deployments.Get(t.Context(), runName(r.namespace, run), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep.Spec.Replicas = ptr.To(int32(0)) // scaled to nothing by hand
+	if _, err := deployments.Update(t.Context(), dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	revived, err := r.Ensure(t.Context(), run, "worker:test", "token")
+	if err != nil || !revived {
+		t.Fatalf("ensure a worker scaled to nothing: revived=%v err=%v", revived, err)
+	}
+	dep, err = deployments.Get(t.Context(), runName(r.namespace, run), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 {
+		t.Fatalf("replicas = %v, want the worker back", dep.Spec.Replicas)
+	}
+	list, err := deployments.List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("the revival made another worker: %d %v", len(list.Items), err)
+	}
 }

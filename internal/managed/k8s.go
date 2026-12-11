@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
 	"github.com/graphene-ci/graphene/internal/probes"
@@ -104,11 +105,11 @@ func (r *k8sRunner) Start(ctx context.Context, runId id.RunId, imageRef, runToke
 	if r.podErr != nil {
 		return fmt.Errorf("managed runs disabled: %w", r.podErr)
 	}
-	exists, err := r.hasRunDeployment(ctx, runId)
+	existing, err := r.runDeployment(ctx, runId)
 	if err != nil {
 		return err
 	}
-	if exists {
+	if existing != nil {
 		return nil
 	}
 	if runToken == "" {
@@ -137,11 +138,23 @@ func (r *k8sRunner) Ensure(ctx context.Context, runId id.RunId, imageRef, runTok
 	if r.clients == nil {
 		return false, fmt.Errorf("managed runs need a Kubernetes client")
 	}
-	exists, err := r.hasRunDeployment(ctx, runId)
+	existing, err := r.runDeployment(ctx, runId)
 	if err != nil {
 		return false, err
 	}
-	if exists {
+	if existing != nil {
+		// A worker scaled to nothing by hand left the run's records
+		// alive with nobody to serve them: their teardown can never
+		// run. The executor lives while its records do, so it is
+		// brought back.
+		if replicas := existing.Spec.Replicas; replicas != nil && *replicas == 0 {
+			existing.Spec.Replicas = ptr.To(int32(1))
+			if _, err := r.clients.AppsV1().Deployments(r.cfg.PodNamespace).Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+				return false, fmt.Errorf("revive run deployment: %w", err)
+			}
+			r.log.Info("managed run deployment revived", xlog.Any("run", runId))
+			return true, nil
+		}
 		return false, nil
 	}
 	if err := r.Start(ctx, runId, imageRef, runToken); err != nil {
@@ -153,18 +166,20 @@ func (r *k8sRunner) Ensure(ctx context.Context, runId id.RunId, imageRef, runTok
 
 // Valid legacy labels remain unchanged. Encoded labels are lookup keys only;
 // annotations preserve the complete identity and are verified before adoption.
-func (r *k8sRunner) hasRunDeployment(ctx context.Context, runId id.RunId) (bool, error) {
+// runDeployment is the run's worker Deployment: nil when there is none.
+func (r *k8sRunner) runDeployment(ctx context.Context, runId id.RunId) (*appsv1.Deployment, error) {
 	selector := labels.Set{labelNamespace: k8sIdentityLabel(r.namespace), labelRun: k8sIdentityLabel(string(runId))}.AsSelector().String()
 	list, err := r.clients.AppsV1().Deployments(r.cfg.PodNamespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
-		return false, fmt.Errorf("find run deployment: %w", err)
+		return nil, fmt.Errorf("find run deployment: %w", err)
 	}
-	for i := range list.Items {
-		if !r.matchesIdentity(&list.Items[i], runId) {
-			return false, fmt.Errorf("run deployment %q belongs to a different identity", list.Items[i].Name)
-		}
+	if len(list.Items) == 0 {
+		return nil, nil
 	}
-	return len(list.Items) > 0, nil
+	if !r.matchesIdentity(&list.Items[0], runId) {
+		return nil, fmt.Errorf("run deployment %q belongs to a different identity", list.Items[0].Name)
+	}
+	return &list.Items[0], nil
 }
 
 func (r *k8sRunner) Reap(ctx context.Context) {
