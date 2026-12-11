@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -28,6 +29,7 @@ import (
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/taskqueue/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -133,6 +135,10 @@ type Worker struct {
 	// burialGrace shortens the grace an unserved record is given in a
 	// test; zero is the production value.
 	burialGrace time.Duration
+	// sweeping lets one dead-run sweep run at a time; sweepWG is waited
+	// for when the tick ends.
+	sweeping atomic.Bool
+	sweepWG  sync.WaitGroup
 
 	startRun RunStarter
 	// ensureHost brings a run-queue worker container up — the managed
@@ -1491,6 +1497,16 @@ func (s *Worker) DeleteOne(ctx context.Context, workflowId string) error {
 			return err
 		}
 	}
+	// The delete is meant for the record that exists now. Its run is
+	// remembered first: names are reused run after run, and a record of
+	// the same name born while this one goes is another one.
+	runId, running, err := s.runningRun(ctx, workflowId)
+	if err != nil {
+		return err
+	}
+	if !running {
+		return nil // already gone, or on its way out
+	}
 	if err := s.deps.Client.SignalWorkflow(ctx, workflowId, "", entity.DeleteSignalName, nil); err != nil {
 		// A record that is already gone IS deleted. Teardown has to be
 		// idempotent: a stand whose holding vanished some other way
@@ -1501,7 +1517,24 @@ func (s *Worker) DeleteOne(ctx context.Context, workflowId string) error {
 		}
 		return err
 	}
-	return s.awaitClosed(ctx, workflowId)
+	return s.awaitClosed(ctx, workflowId, runId)
+}
+
+// runningRun is the run of the record that exists now, and whether it is
+// running at all.
+func (s *Worker) runningRun(ctx context.Context, workflowId string) (string, bool, error) {
+	d, err := s.deps.Client.DescribeWorkflowExecution(ctx, workflowId, "")
+	if err != nil {
+		if alreadyGone(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	info := d.GetWorkflowExecutionInfo()
+	if info.GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		return "", false, nil
+	}
+	return info.GetExecution().GetRunId(), true, nil
 }
 
 // drainMachine deletes every entity record still running on a machine's
@@ -1829,7 +1862,13 @@ const pollerFreshness = time.Minute
 // worker has polled for the burial grace is buried — terminated, with
 // the reason on it — because nothing that waits on it would ever end
 // otherwise. A record that is served is waited for as long as it takes.
-func (s *Worker) awaitClosed(ctx context.Context, workflowId string) error {
+//
+// runId is the record's own run, read before the delete was sent: the
+// wait follows that run, not the name. A record of the same name born
+// while this one goes is another one — waiting for the name held every
+// teardown of a reused name until the new record closed in its turn,
+// and with it the stand whose cleanup it was.
+func (s *Worker) awaitClosed(ctx context.Context, workflowId, runId string) error {
 	grace, tick := s.burialWait(), s.burialTick()
 	var (
 		queue    string        // the record's queue, once known
@@ -1837,18 +1876,30 @@ func (s *Worker) awaitClosed(ctx context.Context, workflowId string) error {
 		since    time.Duration // since the queue was last looked at
 	)
 	for {
-		d, err := s.deps.Client.DescribeWorkflowExecution(ctx, workflowId, "")
+		d, err := s.deps.Client.DescribeWorkflowExecution(ctx, workflowId, runId)
 		if err != nil {
 			return nil // not found: already gone
 		}
-		if d.GetWorkflowExecutionInfo().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		info := d.GetWorkflowExecutionInfo()
+		if info.GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW {
+			// The record went on in a new run; the delete reaches it
+			// there, and so does the wait.
+			next, err := s.deps.Client.DescribeWorkflowExecution(ctx, workflowId, "")
+			if err != nil || next.GetWorkflowExecutionInfo().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+				return nil
+			}
+			runId = next.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+			queue = ""
+			continue
+		}
+		if info.GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
 			return nil
 		}
 		if activity.IsActivity(ctx) {
 			activity.RecordHeartbeat(ctx, "awaiting teardown of "+workflowId)
 		}
 		if queue == "" {
-			queue = d.GetWorkflowExecutionInfo().GetTaskQueue()
+			queue = info.GetTaskQueue()
 		}
 		since += tick
 		if queue != "" && queue != wire.ServerQueue && since >= grace/10 {
@@ -1860,7 +1911,7 @@ func (s *Worker) awaitClosed(ctx context.Context, workflowId string) error {
 			case unserved.IsZero():
 				unserved = time.Now()
 			case time.Since(unserved) >= grace:
-				return s.bury(ctx, workflowId, queue, grace)
+				return s.bury(ctx, workflowId, runId, queue, grace)
 			}
 		}
 		select {
@@ -1900,9 +1951,9 @@ func freshPoller(pollers []*taskqueue.PollerInfo) bool {
 // on a machine that went away there is nothing left to remove — and the
 // record says why it ended, instead of holding every teardown that
 // waits on it.
-func (s *Worker) bury(ctx context.Context, workflowId, queue string, grace time.Duration) error {
+func (s *Worker) bury(ctx context.Context, workflowId, runId, queue string, grace time.Duration) error {
 	reason := "buried: no worker polled " + queue + " for " + grace.String()
-	if err := s.deps.Client.TerminateWorkflow(ctx, workflowId, "", reason); err != nil && !alreadyGone(err) {
+	if err := s.deps.Client.TerminateWorkflow(ctx, workflowId, runId, reason); err != nil && !alreadyGone(err) {
 		return fmt.Errorf("bury %s: %w", workflowId, err)
 	}
 	s.deps.Log.Warn("record buried: nothing served its queue",
@@ -2116,10 +2167,11 @@ func (s *Worker) fireDownstream(ctx context.Context, upstream, runId, outcome st
 func (s *Worker) ReapExecutors(ctx context.Context, every time.Duration) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
+loop:
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			break loop
 		case <-ticker.C:
 		}
 		for agentId, runs := range s.deps.Registry.RunContainers(s.deps.Namespace) {
@@ -2138,7 +2190,9 @@ func (s *Worker) ReapExecutors(ctx context.Context, every time.Duration) {
 			}
 		}
 		s.resurrectExecutors(ctx)
+		s.sweepDeadRuns(ctx)
 	}
+	s.sweepWG.Wait() // a teardown that began is not abandoned with the tick
 }
 
 // resurrectExecutors is the tick's second pass: every queue with live
@@ -2227,7 +2281,22 @@ const MetricResurrected = "graphene.executor.resurrected"
 // records — visibility is the source, so the scan survives any loss of
 // process memory. The server's own queue is not a candidate.
 func (s *Worker) liveEntityQueues(ctx context.Context) (map[string]struct{}, error) {
+	infos, err := s.runningEntityInfos(ctx)
+	if err != nil {
+		return nil, err
+	}
 	queues := map[string]struct{}{}
+	for _, info := range infos {
+		if q := info.GetTaskQueue(); q != "" && q != wire.ServerQueue {
+			queues[q] = struct{}{}
+		}
+	}
+	return queues, nil
+}
+
+// runningEntityInfos lists the entity records that are open right now.
+func (s *Worker) runningEntityInfos(ctx context.Context) ([]*workflowpb.WorkflowExecutionInfo, error) {
+	var out []*workflowpb.WorkflowExecutionInfo
 	var nextPage []byte
 	for {
 		resp, err := s.deps.Client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
@@ -2237,16 +2306,73 @@ func (s *Worker) liveEntityQueues(ctx context.Context) (map[string]struct{}, err
 		if err != nil {
 			return nil, err
 		}
-		for _, info := range resp.GetExecutions() {
-			if q := info.GetTaskQueue(); q != "" && q != wire.ServerQueue {
-				queues[q] = struct{}{}
-			}
-		}
+		out = append(out, resp.GetExecutions()...)
 		nextPage = resp.GetNextPageToken()
 		if len(nextPage) == 0 {
-			return queues, nil
+			return out, nil
 		}
 	}
+}
+
+// sweepDeadRuns finishes what a run could not: a run whose workflow is
+// over while records of it are still alive died without its teardown —
+// Temporal ends a run at its history limit exactly so — and its machines
+// would stay up until someone deleted them by hand. The same cascade
+// the run's own cleanup runs takes them down.
+//
+// Only a record the run OWNS directly tells of it: a record handed to a
+// stand is the stand's, and what a dead run's records own goes with them.
+// The teardown is minutes, so it runs beside the tick, one sweep at a
+// time, and is waited for when the tick ends.
+func (s *Worker) sweepDeadRuns(ctx context.Context) {
+	infos, err := s.runningEntityInfos(ctx)
+	if err != nil {
+		s.deps.Log.Warn("dead-run scan failed", xlog.Err(err))
+		return
+	}
+	var dead []id.RunId
+	seen := map[id.RunId]bool{}
+	for _, info := range infos {
+		raw, isRun := strings.CutPrefix(ownerAttribute(info), "run/")
+		runId := id.RunId(raw)
+		if !isRun || seen[runId] || s.runOpen(ctx, runId) {
+			continue
+		}
+		seen[runId] = true
+		dead = append(dead, runId)
+	}
+	if len(dead) == 0 || !s.sweeping.CompareAndSwap(false, true) {
+		return
+	}
+	s.sweepWG.Add(1)
+	go func() {
+		defer s.sweeping.Store(false)
+		defer s.sweepWG.Done()
+		for _, runId := range dead {
+			if ctx.Err() != nil {
+				return
+			}
+			s.deps.Log.Warn("a run is over with records of it alive: taking them down", xlog.Any("run", runId))
+			if err := s.CascadeDelete(ctx, ref.RunOwner(runId)); err != nil && ctx.Err() == nil {
+				s.deps.Log.Error("the leftovers of a dead run did not all go; the next tick tries again",
+					xlog.Any("run", runId), xlog.Err(err))
+			}
+		}
+	}()
+}
+
+// ownerAttribute reads the owner a record was given off the search
+// attributes its listing carries.
+func ownerAttribute(info *workflowpb.WorkflowExecutionInfo) string {
+	payload, ok := info.GetSearchAttributes().GetIndexedFields()[wire.SearchAttrOwner.GetName()]
+	if !ok {
+		return ""
+	}
+	var owner string
+	if converter.GetDefaultDataConverter().FromPayload(payload, &owner) != nil {
+		return ""
+	}
+	return owner
 }
 
 // imageForRunQueue recovers the worker image of a run's queue: first

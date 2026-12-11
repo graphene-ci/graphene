@@ -37,6 +37,7 @@ import (
 	"go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -191,7 +192,7 @@ func TestFullContour(t *testing.T) {
 		"agentId":    agentId,
 		"markerDir":  markerDir,
 		"keep":       3 * time.Second,
-		"volumeName": volumeName,
+		"volumeName": volumeName, "artifactName": "e2e-report", "hold": time.Duration(0),
 	})
 	params := base64.StdEncoding.EncodeToString(paramsJSON)
 	// The run starts through the CONNECT port — the browser-facing
@@ -390,7 +391,10 @@ func TestFullContour(t *testing.T) {
 	if code, out := startAgain(body); code != http.StatusOK || out["decision"] != "exists" || out["runId"] != runId {
 		t.Fatalf("replayed start: %d %v, want 200 decision=exists runId=%s", code, out, runId)
 	}
-	otherParams, _ := json.Marshal(map[string]any{"agentId": agentId, "markerDir": markerDir, "keep": time.Second, "volumeName": volumeName})
+	otherParams, _ := json.Marshal(map[string]any{
+		"agentId": agentId, "markerDir": markerDir, "keep": time.Second, "volumeName": volumeName,
+		"artifactName": "e2e-report", "hold": time.Duration(0),
+	})
 	otherBody, _ := json.Marshal(map[string]any{"runId": runId, "pipeline": "e2e", "params": base64.StdEncoding.EncodeToString(otherParams)})
 	if code, out := startAgain(otherBody); code != http.StatusConflict {
 		t.Fatalf("another request under the spent id: %d %v, want 409", code, out)
@@ -477,6 +481,128 @@ func TestFullContour(t *testing.T) {
 	awaitTrue(ctx, t, "machine container stopped", func() bool {
 		entries, err := os.ReadDir(filepath.Join(agentData, "state"))
 		return err == nil && len(entries) == 0
+	})
+
+	// A run that dies WITHOUT its teardown — Temporal ends a run at its
+	// history limit exactly so, from outside — has its leftovers taken
+	// down by the server's tick, not left running for a hand delete: a
+	// volume the run owned, on the run's machine.
+	killed := "run-e2e-killed"
+	killedVolume := "graphene-e2e-killed-" + runId
+	t.Cleanup(func() { _ = exec.Command("docker", "volume", "rm", "-f", killedVolume).Run() })
+	killedWorker := command(ctx, pipelineBin, nil,
+		"GRAPHENE_ROLE=run",
+		"GRAPHENE_RUN_ID="+killed,
+		"GRAPHENE_ADDRESS="+doorAddr,
+		"GRAPHENE_NAMESPACE=default",
+		"GRAPHENE_TOKEN="+runToken,
+		"GRAPHENE_IMAGE="+pipelineBin,
+		"GRAPHENE_INSECURE=1",
+	)
+	var killedWorkerLog bytes.Buffer
+	killedWorker.Stderr = &killedWorkerLog
+	if err := killedWorker.Start(); err != nil {
+		t.Fatalf("start the second run worker: %v", err)
+	}
+	defer stop(killedWorker)
+	// What the stalled run was doing, for the failure message.
+	tail := func() string {
+		var last []string
+		hist := srv.Client().GetWorkflowHistory(ctx, "run/"+killed, "", false, 0)
+		for hist.HasNext() {
+			event, err := hist.Next()
+			if err != nil {
+				break
+			}
+			attrs := event.GetActivityTaskScheduledEventAttributes()
+			last = append(last, fmt.Sprintf("%s %s", event.GetEventType().String(), attrs.GetActivityType().GetName()))
+			if len(last) > 14 {
+				last = last[1:]
+			}
+		}
+		return strings.Join(last, "\n  ") + "\n--- open entity records:\n  " + strings.Join(openEntities(ctx, srv), "\n  ") +
+			"\n--- stand:\n  " + pending(ctx, srv, "stand/e2e") + "\n--- agent:\n  " + pending(ctx, srv, "agent/"+agentId) + "\n--- run:\n  " + pending(ctx, srv, "run/"+killed) +
+			"\n--- run worker:\n" + tailOf(killedWorkerLog.String(), 3000)
+	}
+	killedParams, _ := json.Marshal(map[string]any{
+		"agentId": agentId, "markerDir": t.TempDir(), "keep": 3 * time.Second,
+		"volumeName": killedVolume, "artifactName": "e2e-report-killed", "hold": 10 * time.Minute,
+	})
+	killedBody, _ := json.Marshal(map[string]any{
+		"runId": killed, "pipeline": "e2e", "params": base64.StdEncoding.EncodeToString(killedParams),
+	})
+	if resp := doJSON(ctx, t, http.MethodPost,
+		"http://"+doorAddr+"/graphene.management.v1.RunsAPI/StartRun", adminToken, killedBody); resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("start the run to be killed: %s: %s", resp.Status, raw)
+	} else {
+		_ = resp.Body.Close()
+	}
+	recordsOf := func(kind, name string) []string {
+		body, _ := json.Marshal(map[string]any{"selector": map[string]any{"kind": kind}})
+		resp := doJSON(ctx, t, http.MethodPost, "http://"+doorAddr+"/graphene.management.v1.ResourcesAPI/List", adminToken, body)
+		defer func() { _ = resp.Body.Close() }()
+		var out struct {
+			Resources []struct {
+				Ref string `json:"ref"`
+			} `json:"resources"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+		var refs []string
+		for _, r := range out.Resources {
+			if strings.Contains(r.Ref, name) {
+				refs = append(refs, r.Ref)
+			}
+		}
+		return refs
+	}
+	// The run reaches its hold: its volume record exists.
+	waitCtx, cancelWait := context.WithTimeout(ctx, 90*time.Second)
+	defer cancelWait()
+	volumes := func() string {
+		inspect := "present"
+		if err := exec.Command("docker", "volume", "inspect", killedVolume).Run(); err != nil {
+			inspect = "absent: " + err.Error()
+		}
+		listed, _ := exec.Command("docker", "volume", "ls", "--format", "{{.Name}}").Output()
+		var mine []string
+		for _, v := range strings.Split(strings.TrimSpace(string(listed)), "\n") {
+			if strings.Contains(v, "e2e") {
+				mine = append(mine, v)
+			}
+		}
+		body, _ := json.Marshal(map[string]any{})
+		resp := doJSON(ctx, t, http.MethodPost, "http://"+doorAddr+"/graphene.management.v1.ResourcesAPI/List", adminToken, body)
+		var all struct {
+			Resources []struct {
+				Ref   string `json:"ref"`
+				Phase string `json:"phase"`
+			} `json:"resources"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&all)
+		_ = resp.Body.Close()
+		var described []string
+		for _, r := range all.Resources {
+			described = append(described, r.Ref+" "+r.Phase)
+		}
+		return fmt.Sprintf("docker volume %s; e2e volumes on the daemon %v; records: %v", inspect, mine, described)
+	}
+	awaiting(waitCtx, t, func() string { return volumes() + "\n" + tail() }, "the run to be killed owns its volume record", func() bool {
+		return exec.Command("docker", "volume", "inspect", killedVolume).Run() == nil && len(recordsOf("docker-volume", killedVolume)) == 1
+	})
+	// What Temporal does at the history limit: the run ends from outside,
+	// and nothing of its own teardown runs.
+	if err := srv.Client().TerminateWorkflow(ctx, "run/"+killed, "", "Workflow history count exceeds limit."); err != nil {
+		t.Fatalf("end the run as the history limit does: %v", err)
+	}
+	awaiting(waitCtx, t, tail, "the server's sweep took the dead run's volume record down", func() bool {
+		return len(recordsOf("docker-volume", killedVolume)) == 0
+	})
+	awaitTrue(ctx, t, "the dead run's docker volume is gone from the machine", func() bool {
+		return exec.Command("docker", "volume", "inspect", killedVolume).Run() != nil
 	})
 
 	stopServer()
@@ -651,4 +777,90 @@ type bearerTransport struct{ token string }
 func (b bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req.Header.Set("Authorization", "Bearer "+b.token)
 	return http.DefaultTransport.RoundTrip(req)
+}
+
+// awaiting is awaitTrue that says what the run was doing when it did
+// not happen.
+func awaiting(ctx context.Context, t *testing.T, diagnose func() string, what string, cond func() bool) {
+	t.Helper()
+	for {
+		if cond() {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s. The run's last events and its worker's log:\n  %s", what, diagnose())
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// tailOf keeps the end of a log for a failure message.
+func tailOf(log string, n int) string {
+	if len(log) > n {
+		return log[len(log)-n:]
+	}
+	return log
+}
+
+// pending names what a workflow is waiting for, for a failure message.
+func pending(ctx context.Context, srv *testsuite.DevServer, workflowID string) string {
+	d, err := srv.Client().DescribeWorkflowExecution(ctx, workflowID, "")
+	if err != nil {
+		return err.Error()
+	}
+	var out []string
+	for _, a := range d.GetPendingActivities() {
+		out = append(out, fmt.Sprintf("activity %s state=%s attempt=%d last=%q", a.GetActivityType().GetName(), a.GetState(), a.GetAttempt(), a.GetLastFailure().GetMessage()))
+	}
+	info := d.GetWorkflowExecutionInfo()
+	// What the last scheduled activity was given.
+	hist := srv.Client().GetWorkflowHistory(ctx, workflowID, "", false, 0)
+	for hist.HasNext() {
+		event, err := hist.Next()
+		if err != nil {
+			break
+		}
+		a := event.GetActivityTaskScheduledEventAttributes()
+		if input := a.GetInput().GetPayloads(); len(input) > 0 {
+			var arg string
+			if converter.GetDefaultDataConverter().FromPayload(input[0], &arg) == nil {
+				out = append(out, fmt.Sprintf("input of %s: %q", a.GetActivityType().GetName(), arg))
+			}
+		}
+	}
+	return fmt.Sprintf("status=%s history=%d %v\n  last events: %v", info.GetStatus(), info.GetHistoryLength(), out, lastEvents(ctx, srv, workflowID))
+}
+
+// lastEvents names a workflow's last history events.
+func lastEvents(ctx context.Context, srv *testsuite.DevServer, workflowID string) []string {
+	var last []string
+	hist := srv.Client().GetWorkflowHistory(ctx, workflowID, "", false, 0)
+	for hist.HasNext() {
+		event, err := hist.Next()
+		if err != nil {
+			break
+		}
+		last = append(last, strings.TrimPrefix(event.GetEventType().String(), "EVENT_TYPE_"))
+		if len(last) > 12 {
+			last = last[1:]
+		}
+	}
+	return last
+}
+
+// openEntities lists the open entity records as Temporal sees them:
+// where each runs and what it is.
+func openEntities(ctx context.Context, srv *testsuite.DevServer) []string {
+	resp, err := srv.Client().ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+		Query: "ExecutionStatus = 'Running' AND EntityKind IS NOT NULL",
+	})
+	if err != nil {
+		return []string{err.Error()}
+	}
+	var out []string
+	for _, info := range resp.GetExecutions() {
+		out = append(out, info.GetExecution().GetWorkflowId()+" on "+info.GetTaskQueue())
+	}
+	return out
 }

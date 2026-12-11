@@ -18,6 +18,7 @@ import (
 	pipelineactivity "github.com/graphene-ci/pipeline/pkg/activity"
 	"github.com/graphene-ci/pipeline/pkg/artifact"
 	"github.com/graphene-ci/pipeline/pkg/pipeline"
+	"go.temporal.io/sdk/workflow"
 )
 
 // Params is the typed input of the run.
@@ -29,6 +30,15 @@ type Params struct {
 	// machine as a LIBRARY KIND entity and hands it to the stand — the
 	// library-kind leg of the contour.
 	VolumeName string `json:"volumeName"`
+	// ArtifactName names the report artifact; empty is "e2e-report". A
+	// second run of the contour passes another name: the first run's
+	// artifact may still be alive under the stand, and an artifact
+	// declared again with other bytes is refused.
+	ArtifactName string `json:"artifactName"`
+	// Hold, when set, is how long the run waits after its volume is up
+	// and before anything is handed to the stand: the contour kills a
+	// run in that window the way Temporal's history limit does.
+	Hold time.Duration `json:"hold"`
 }
 
 // Result is the run's output.
@@ -108,11 +118,15 @@ func main() {
 
 		// An artifact from bytes the run computed; then attached back the
 		// foreign way and read.
-		art := pipeline.NewArtifact(ctx, "e2e-report", artifact.FromBytes([]byte(report)))
+		artifactName := params.ArtifactName
+		if artifactName == "" {
+			artifactName = "e2e-report"
+		}
+		art := pipeline.NewArtifact(ctx, artifactName, artifact.FromBytes([]byte(report)))
 		if state := art.Ready(ctx); !state.Verified {
 			return Result{}, fmt.Errorf("artifact not verified")
 		}
-		baseline := pipeline.AttachArtifact(ctx, "e2e-report")
+		baseline := pipeline.AttachArtifact(ctx, artifactName)
 		digest := baseline.Ready(ctx).Blob.Digest
 
 		// Long life is a transfer: the artifact goes to the pipeline's
@@ -128,6 +142,11 @@ func main() {
 		vol := dockerlib.Volume(ctx, agent, volume.CreateOptions{Name: params.VolumeName})
 		if info := vol.Ready(ctx); info.Name != params.VolumeName {
 			return Result{}, fmt.Errorf("volume ready: want %q, got %q", params.VolumeName, info.Name)
+		}
+		if params.Hold > 0 {
+			if err := workflow.Sleep(ctx.Context, params.Hold); err != nil {
+				return Result{}, fmt.Errorf("hold: %w", err)
+			}
 		}
 		pipeline.ToStand(ctx, vol, pipeline.KeepFor(params.Keep))
 

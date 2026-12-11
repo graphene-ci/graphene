@@ -16,6 +16,7 @@ import (
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/graphene-ci/pipeline/pkg/ref"
@@ -31,9 +32,17 @@ type burialClient struct {
 	open map[string]string
 	// owner of a record, for the cascade's "what does X own" lookups.
 	owner map[string]string
+	// runStatus is how Temporal answers for a run's workflow; a run not
+	// named here is running.
+	runStatus map[string]enums.WorkflowExecutionStatus
 	// pollers of a queue by name; a queue missing here is polled live.
 	pollers map[string][]*taskqueue.PollerInfo
 
+	// run of each open record: what the delete follows.
+	run map[string]string
+	// reborn names a record that comes back under the same name, as
+	// another run's, the moment it closes.
+	reborn map[string]string
 	// stubborn records never close on a delete signal: their teardown
 	// cannot run where they are.
 	stubborn map[string]bool
@@ -70,27 +79,56 @@ func (c *burialClient) ListWorkflow(_ context.Context, req *workflowservice.List
 	for id, queue := range c.open {
 		out.Executions = append(out.Executions, &workflowpb.WorkflowExecutionInfo{
 			Execution: &commonpb.WorkflowExecution{WorkflowId: id}, TaskQueue: queue,
+			SearchAttributes: ownerAttributes(c.owner[id]),
 		})
 	}
 	return out, nil
 }
 
-func (c *burialClient) DescribeWorkflowExecution(_ context.Context, workflowID, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+// ownerAttributes is the owner as Temporal lists it: the payload the
+// SDK made when the record was given its owner.
+func ownerAttributes(owner string) *commonpb.SearchAttributes {
+	if owner == "" {
+		return nil
+	}
+	payload, err := converter.GetDefaultDataConverter().ToPayload(owner)
+	if err != nil {
+		panic(err)
+	}
+	return &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{wire.SearchAttrOwner.GetName(): payload}}
+}
+
+func (c *burialClient) DescribeWorkflowExecution(_ context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if runId, isRun := strings.CutPrefix(workflowID, "run/"); isRun {
+		status := c.runStatus[runId]
+		if status == enums.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED {
+			status = enums.WORKFLOW_EXECUTION_STATUS_RUNNING
+		}
+		return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+			Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID}, Status: status,
+		}}, nil
+	}
 	queue, running := c.open[workflowID]
-	if !running {
-		return nil, serviceerror.NewNotFound("no such workflow")
+	if !running || (runID != "" && runID != c.runOf(workflowID)) {
+		return nil, serviceerror.NewNotFound("workflow execution already completed")
 	}
 	c.described++
 	if n, ok := c.closing[workflowID]; ok {
 		if n--; n == 0 {
-			delete(c.open, workflowID)
-			return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-				Status: enums.WORKFLOW_EXECUTION_STATUS_COMPLETED,
-			}}, nil
+			c.close(workflowID)
+			// A reborn name answers with the new record at once, the way
+			// Temporal does: the name is taken again the moment it is free.
+			if _, reborn := c.reborn[workflowID]; !reborn {
+				return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+					Status: enums.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+				}}, nil
+			}
+			delete(c.closing, workflowID)
+		} else {
+			c.closing[workflowID] = n
 		}
-		c.closing[workflowID] = n
 	}
 	if c.closeOnStep > 0 && c.described >= c.closeOnStep {
 		clear(c.open)
@@ -99,7 +137,7 @@ func (c *burialClient) DescribeWorkflowExecution(_ context.Context, workflowID, 
 		}}, nil
 	}
 	return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID}, TaskQueue: queue,
+		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: c.runOf(workflowID)}, TaskQueue: queue,
 		Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
 	}}, nil
 }
@@ -130,8 +168,28 @@ func (c *burialClient) TerminateWorkflow(_ context.Context, workflowID, _ string
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.terminated = append(c.terminated, workflowID+" "+reason)
-	delete(c.open, workflowID)
+	c.close(workflowID)
 	return nil
+}
+
+// runOf is the run of an open record: its own when it was given one,
+// else one derived from the record.
+func (c *burialClient) runOf(id string) string {
+	if r, ok := c.run[id]; ok {
+		return r
+	}
+	return "run-of-" + id
+}
+
+// close ends a record, and brings back the ones marked reborn under the
+// same name with another run.
+func (c *burialClient) close(id string) {
+	queue := c.open[id]
+	delete(c.open, id)
+	delete(c.run, id)
+	if reborn, ok := c.reborn[id]; ok {
+		c.open[id], c.run[id] = queue, reborn
+	}
 }
 
 // pollerAgo is a poller whose last access was d ago.
@@ -266,4 +324,80 @@ func indexOf(all []string, want string) int {
 		}
 	}
 	return -1
+}
+
+// A run that is over while records of it are still alive died without
+// its teardown — Temporal ends a run at its history limit exactly so.
+// The tick takes them down; a live run's records and a record handed to
+// a stand are not touched.
+func TestSweepTakesDownWhatADeadRunLeft(t *testing.T) {
+	t.Parallel()
+	machineQueue := wire.AgentRunQueue("db", "r1")
+	c := &burialClient{
+		open: map[string]string{
+			"agent/db":          wire.ServerQueue,
+			"docker/r1-db-1-pg": machineQueue,
+			"docker/live-pg":    wire.AgentRunQueue("other", "live"),
+			"docker/on-stand":   wire.AgentRunQueue("other", "r9"),
+		},
+		owner: map[string]string{
+			"agent/db":          "run/r1",
+			"docker/r1-db-1-pg": "agent/db",
+			"docker/live-pg":    "run/live",
+			"docker/on-stand":   "stand/s",
+		},
+		runStatus: map[string]enums.WorkflowExecutionStatus{"r1": enums.WORKFLOW_EXECUTION_STATUS_TERMINATED},
+	}
+	w := &Worker{deps: Deps{Client: c, Log: xlog.New(xlog.NopCore{})}, burialGrace: 40 * time.Millisecond}
+
+	w.sweepDeadRuns(context.Background())
+	w.sweepWG.Wait()
+
+	require.Equal(t, map[string]string{
+		"docker/live-pg":  wire.AgentRunQueue("other", "live"),
+		"docker/on-stand": wire.AgentRunQueue("other", "r9"),
+	}, c.open)
+	require.ElementsMatch(t, []string{"docker/r1-db-1-pg", "agent/db"}, c.signals)
+}
+
+// With every run alive the sweep starts nothing.
+func TestSweepLeavesLivingRunsAlone(t *testing.T) {
+	t.Parallel()
+	c := &burialClient{
+		open:  map[string]string{"docker/live-pg": wire.RunQueue("live")},
+		owner: map[string]string{"docker/live-pg": "run/live"},
+	}
+	w := &Worker{deps: Deps{Client: c, Log: xlog.New(xlog.NopCore{})}}
+	w.sweepDeadRuns(context.Background())
+	w.sweepWG.Wait()
+	require.Empty(t, c.signals)
+	require.False(t, w.sweeping.Load())
+}
+
+// A record's name is reused run after run. While one record goes, the
+// next run's record of the same name comes up: the delete of the first
+// ends with the first, and the wait never becomes a wait for the second.
+// Waiting for the name held a stand's whole cleanup until the new record
+// closed in its turn.
+func TestAwaitEndsWithTheRecordItDeleted(t *testing.T) {
+	t.Parallel()
+	c := &burialClient{
+		open:   map[string]string{"agent/db": wire.ServerQueue},
+		run:    map[string]string{"agent/db": "run-one"},
+		reborn: map[string]string{"agent/db": "run-two"},
+	}
+	w := &Worker{deps: Deps{Client: c, Log: xlog.New(xlog.NopCore{})}}
+
+	done := make(chan error, 1)
+	go func() { done <- w.DeleteOne(context.Background(), "agent/db") }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delete waited for the record born under the same name")
+	}
+	// The second record is alive and was not touched.
+	require.Equal(t, map[string]string{"agent/db": wire.ServerQueue}, c.open)
+	require.Equal(t, "run-two", c.runOf("agent/db"))
+	require.Equal(t, []string{"agent/db"}, c.signals, "the delete was sent once, to the first record")
 }
