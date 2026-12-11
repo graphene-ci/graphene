@@ -620,6 +620,9 @@ func translate(he *historypb.HistoryEvent, sched map[int64]*historypb.ActivityTa
 	case he.GetWorkflowExecutionTerminatedEventAttributes() != nil:
 		ev.Kind = "run-terminated"
 		ev.Status = selector.PhaseTerminated
+		// Who ended it and why lives nowhere else: Temporal names its
+		// own cause here ("Workflow history count exceeds limit.").
+		ev.Error = he.GetWorkflowExecutionTerminatedEventAttributes().GetReason()
 	case he.GetWorkflowExecutionContinuedAsNewEventAttributes() != nil:
 		ev.Kind = "run-continued-as-new"
 	case he.GetActivityTaskScheduledEventAttributes() != nil:
