@@ -143,8 +143,7 @@ func TestFullContour(t *testing.T) {
 	// pipeline binary in the machine role).
 	agentData := t.TempDir()
 	if dir := os.Getenv("GRAPHENE_E2E_LOGS"); dir != "" {
-		agentData = filepath.Join(dir, "agent-data")
-		_ = os.MkdirAll(agentData, 0o750) //nolint:gosec // test log dir named by the runner
+		agentData = freshDir(t, filepath.Join(dir, "agent-data"))
 	}
 	agent := command(ctx, agentBin, nil,
 		"GRAPHENE_AGENT_SERVER="+doorAddr,
@@ -163,8 +162,7 @@ func TestFullContour(t *testing.T) {
 	// server's proxy — never Temporal itself.
 	markerDir := t.TempDir()
 	if dir := os.Getenv("GRAPHENE_E2E_LOGS"); dir != "" {
-		markerDir = filepath.Join(dir, "markers")
-		_ = os.MkdirAll(markerDir, 0o750) //nolint:gosec // test log dir named by the runner
+		markerDir = freshDir(t, filepath.Join(dir, "markers"))
 	}
 	runWorker := command(ctx, pipelineBin, nil,
 		"GRAPHENE_ROLE=run",
@@ -821,6 +819,23 @@ func awaiting(ctx context.Context, t *testing.T, diagnose func() string, what st
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+// freshDir makes a kept directory hold nothing from a run before this
+// one. GRAPHENE_E2E_LOGS keeps the contour's logs between runs for
+// inspection; the agent's state and the markers live there too, and
+// those are state, not logs: a container record a killed run left is
+// loaded by the next agent as its own, and the contour then waits out
+// its whole budget for that container to stop.
+func freshDir(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.RemoveAll(dir); err != nil { //nolint:gosec // test state dir named by the runner
+		t.Fatalf("clear %s: %v", dir, err)
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil { //nolint:gosec // test state dir named by the runner
+		t.Fatalf("create %s: %v", dir, err)
+	}
+	return dir
 }
 
 // tailOf keeps the end of a log for a failure message.
