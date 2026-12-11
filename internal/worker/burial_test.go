@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"go.temporal.io/sdk/client"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/graphene-ci/pipeline/pkg/ref"
 	"github.com/graphene-ci/pipeline/pkg/wire"
 )
 
@@ -24,8 +26,11 @@ import (
 // their queues, the pollers of a queue, and what the worker sends.
 type burialClient struct {
 	client.Client
+	mu sync.Mutex // the cascade walks siblings in parallel
 	// open is every record still running: its queue.
 	open map[string]string
+	// owner of a record, for the cascade's "what does X own" lookups.
+	owner map[string]string
 	// pollers of a queue by name; a queue missing here is polled live.
 	pollers map[string][]*taskqueue.PollerInfo
 
@@ -43,9 +48,24 @@ type burialClient struct {
 }
 
 func (c *burialClient) ListWorkflow(_ context.Context, req *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	out := &workflowservice.ListWorkflowExecutionsResponse{}
 	if req.Query != runningEntities {
-		return out, nil // a subtree lookup: the records here own nothing
+		// A subtree lookup: only the records owned by the named owner.
+		_, owner, ok := strings.Cut(req.Query, "EntityOwner = '")
+		if !ok {
+			return out, nil
+		}
+		owner, _, _ = strings.Cut(owner, "'")
+		for id, o := range c.owner {
+			if o == owner {
+				if queue, running := c.open[id]; running {
+					out.Executions = append(out.Executions, &workflowpb.WorkflowExecutionInfo{Execution: &commonpb.WorkflowExecution{WorkflowId: id}, TaskQueue: queue})
+				}
+			}
+		}
+		return out, nil
 	}
 	for id, queue := range c.open {
 		out.Executions = append(out.Executions, &workflowpb.WorkflowExecutionInfo{
@@ -56,6 +76,8 @@ func (c *burialClient) ListWorkflow(_ context.Context, req *workflowservice.List
 }
 
 func (c *burialClient) DescribeWorkflowExecution(_ context.Context, workflowID, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	queue, running := c.open[workflowID]
 	if !running {
 		return nil, serviceerror.NewNotFound("no such workflow")
@@ -83,10 +105,14 @@ func (c *burialClient) DescribeWorkflowExecution(_ context.Context, workflowID, 
 }
 
 func (c *burialClient) DescribeTaskQueue(_ context.Context, queue string, _ enums.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return &workflowservice.DescribeTaskQueueResponse{Pollers: c.pollers[queue]}, nil
 }
 
 func (c *burialClient) SignalWorkflow(_ context.Context, workflowID, _ string, signal string, _ any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if _, running := c.open[workflowID]; !running {
 		return serviceerror.NewNotFound("workflow execution already completed")
 	}
@@ -101,6 +127,8 @@ func (c *burialClient) SignalWorkflow(_ context.Context, workflowID, _ string, s
 }
 
 func (c *burialClient) TerminateWorkflow(_ context.Context, workflowID, _ string, reason string, _ ...any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.terminated = append(c.terminated, workflowID+" "+reason)
 	delete(c.open, workflowID)
 	return nil
@@ -195,4 +223,47 @@ func TestStalePollerIsNoService(t *testing.T) {
 	require.NoError(t, w.DeleteOne(context.Background(), "docker/r1-db-1-pg"))
 	require.Len(t, c.terminated, 1)
 	require.True(t, strings.HasPrefix(c.terminated[0], "docker/r1-db-1-pg buried"), c.terminated[0])
+}
+
+// The leftovers of a run that is over go down by ownership: a machine's
+// records before the machine, a machine before what it sits in, and
+// another run's records untouched.
+func TestCascadeTakesDownWhatAClosedRunLeft(t *testing.T) {
+	t.Parallel()
+	runQueue, machineQueue := wire.RunQueue("r1"), wire.AgentRunQueue("db", "r1")
+	c := &burialClient{
+		open: map[string]string{
+			"agent/db":          wire.ServerQueue,
+			"docker/r1-db-1-pg": machineQueue,
+			"k8s.vm/vm-1":       runQueue,
+			"k8s.net/net-1":     runQueue,
+			"docker/other-pg":   wire.AgentRunQueue("other", "r2"),
+		},
+		owner: map[string]string{
+			"agent/db":          "run/r1",
+			"docker/r1-db-1-pg": "agent/db",
+			"k8s.net/net-1":     "run/r1",
+			"k8s.vm/vm-1":       "k8s.net/net-1",
+			"docker/other-pg":   "run/r2",
+		},
+	}
+	w := &Worker{deps: Deps{Client: c, Log: xlog.New(xlog.NopCore{})}}
+	require.NoError(t, w.CascadeDelete(context.Background(), ref.RunOwner("r1")))
+
+	require.Equal(t, map[string]string{"docker/other-pg": wire.AgentRunQueue("other", "r2")}, c.open)
+	require.Len(t, c.signals, 4, "each record is deleted once: %v", c.signals)
+	// The machine is deleted only after its records are gone.
+	require.Less(t, indexOf(c.signals, "docker/r1-db-1-pg"), indexOf(c.signals, "agent/db"))
+	// The VM sits in the network: the network waits for it.
+	require.Less(t, indexOf(c.signals, "k8s.vm/vm-1"), indexOf(c.signals, "k8s.net/net-1"))
+	require.Empty(t, c.terminated)
+}
+
+func indexOf(all []string, want string) int {
+	for i, s := range all {
+		if s == want {
+			return i
+		}
+	}
+	return -1
 }

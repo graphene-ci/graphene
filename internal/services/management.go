@@ -913,7 +913,14 @@ func (m *Management) Delete(ctx context.Context, creq *connect.Request[managemen
 	// resources down on the way out (guaranteed teardown), so cascading
 	// them from here would race its own cleanup.
 	if runId, ok := strings.CutPrefix(req.GetRef(), "run/"); ok {
-		if err := deleteRun(ctx, b, runId); err != nil {
+		// A teardown has to be followable in the server's own log: it takes
+		// minutes, and an operator who sees nothing wonders whether it began.
+		logf := func(msg string) {
+			if m.Log != nil {
+				m.Log.Info(msg, xlog.String("record", req.GetRef()))
+			}
+		}
+		if err := deleteRun(ctx, b.Client, b.Worker, runId, logf); err != nil {
 			return nil, err
 		}
 		return connect.NewResponse(&managementv1.DeleteResponse{}), nil
@@ -927,23 +934,46 @@ func (m *Management) Delete(ctx context.Context, creq *connect.Request[managemen
 	return connect.NewResponse(&managementv1.DeleteResponse{}), nil
 }
 
+// teardownTimeout bounds the teardown of what a run left behind: the
+// same bound its own cleanup has.
+const teardownTimeout = 30 * time.Minute
+
+// cascader tears down what an owner still holds; the namespace's worker is it.
+type cascader interface {
+	CascadeDelete(ctx context.Context, owner ref.OwnerRef) error
+}
+
 // deleteRun ends a run. A running one is cancelled and tears its own
-// resources down on the way out; one that is over — completed, failed,
-// terminated by hand — cannot be, and what it left behind is taken down
-// from here: the cascade walks a run's closed records too. Until it did,
-// a run whose teardown had hung could never be finished through the API.
-func deleteRun(ctx context.Context, b *nsbundle.Bundle, runId string) error {
-	if err := b.Client.CancelWorkflow(ctx, "run/"+runId, ""); err == nil {
-		return nil
-	} else {
-		var notFound *serviceerror.NotFound
-		if !errors.As(err, &notFound) {
-			return temporalStatus(err, codes.FailedPrecondition)
-		}
+// resources down on the way out. One that is over — completed, failed,
+// terminated by hand or by Temporal's history limit — has nothing left
+// to cancel: what it left behind is taken down from here, the cascade
+// walking a run's closed records too. Until it did, a run whose teardown
+// had hung could never be finished through the API.
+//
+// The run's status decides, never the cancel's answer: Temporal accepts
+// a cancel for a closed run as a no-op and answers success, so a delete
+// that looked only at the cancel reported a teardown that never ran.
+func deleteRun(ctx context.Context, c client.Client, cas cascader, runId string, logf func(string)) error {
+	d, err := c.DescribeWorkflowExecution(ctx, "run/"+runId, "")
+	if err != nil {
+		return temporalStatus(err, codes.FailedPrecondition)
 	}
-	if err := b.Worker.CascadeDelete(ctx, ref.RunOwner(id.RunId(runId))); err != nil {
+	if d.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		logf("run cancelled: it tears its own resources down")
+		return c.CancelWorkflow(ctx, "run/"+runId, "")
+	}
+	// Minutes, not seconds, and not the caller's patience: machines and
+	// networks go down one by one, and a teardown that began finishes
+	// though the client hangs up. A repeated delete is harmless — the
+	// signals and the waits repeat, the records go once.
+	logf("run is over: taking down what it left behind")
+	teardown, cancel := context.WithTimeout(context.WithoutCancel(ctx), teardownTimeout)
+	defer cancel()
+	if err := cas.CascadeDelete(teardown, ref.RunOwner(id.RunId(runId))); err != nil {
+		logf("the run's leftovers did not all go: repeat the delete")
 		return status.Error(codes.Internal, err.Error())
 	}
+	logf("the run's leftovers are gone")
 	return nil
 }
 
