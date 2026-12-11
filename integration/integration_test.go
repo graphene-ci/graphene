@@ -604,10 +604,38 @@ func TestFullContour(t *testing.T) {
 	awaitTrue(ctx, t, "the dead run's docker volume is gone from the machine", func() bool {
 		return exec.Command("docker", "volume", "inspect", killedVolume).Run() != nil
 	})
+	// …and its machine last: the executor is reaped by the tick that
+	// finds the run over and its queue empty. Awaited, or the executor
+	// outlives the contour.
+	awaitTrue(ctx, t, "the dead run's executor is stopped", func() bool {
+		entries, err := os.ReadDir(filepath.Join(agentData, "state"))
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if strings.Contains(entry.Name(), killed) {
+				return false
+			}
+		}
+		return true
+	})
 
+	// The stop is the price of every restart: nothing the door held may
+	// hold the process — the server is one pod by design, and for as
+	// long as it stops no agent, executor or console reaches anything.
+	began := time.Now()
 	stopServer()
 	<-serverDone
+	stopped := time.Since(began)
+	t.Logf("MEASURE the server stopped in %s", stopped)
+	if stopped > stopBound {
+		t.Errorf("the server took %s to stop, more than %s", stopped, stopBound)
+	}
 }
+
+// stopBound is what a stop may cost: a drain of the work in flight, not
+// a wait for the clients to let go.
+const stopBound = 5 * time.Second
 
 func build(t *testing.T, dir, name, workdir, pkg string) string {
 	t.Helper()
