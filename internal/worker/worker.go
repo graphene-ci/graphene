@@ -1973,14 +1973,14 @@ func freshPoller(pollers []*taskqueue.PollerInfo) bool {
 	return false
 }
 
-// QueuePolled reports whether a worker serves the queue: Temporal
-// remembers a queue's pollers for minutes after their last poll, so a
-// queue with none has not been served for that long. It is asked of
-// the list of pollers and not of how fresh one is — an idle worker sits
-// in a long poll, and its last access ages for as long as that poll
-// lasts, so a fresh-only reading would now and then call a served queue
-// unserved. A queue Temporal cannot describe counts as served: nothing
-// is ended on doubt.
+// QueuePolled reports whether a worker serves the queue. Temporal keeps
+// a queue's pollers listed for five minutes after their last poll
+// (measured on Temporal 1.31), so a queue with none has not been served
+// for that long. It is asked of the list of pollers and not of how
+// fresh one is: an idle worker's last access is the start of its long
+// poll and ages for the whole minute that poll lasts, so a fresh-only
+// reading now and then calls a served queue unserved. A queue Temporal
+// cannot describe counts as served: nothing is ended on doubt.
 func QueuePolled(ctx context.Context, c client.Client, queue string) bool {
 	tq, err := c.DescribeTaskQueue(ctx, queue, enums.TASK_QUEUE_TYPE_WORKFLOW)
 	return err != nil || len(tq.GetPollers()) > 0
