@@ -618,6 +618,47 @@ func TestFullContour(t *testing.T) {
 		return true
 	})
 
+	// A run nobody serves cannot carry a cancel out: no worker ever takes
+	// a task of its workflow, and a cancel is one — Temporal accepts it
+	// and the run stays "running" for good (one sat three months on
+	// production). Cancelled or deleted through the API, such a run is
+	// ended on the spot.
+	for _, how := range []struct{ name, api, body string }{
+		{"run-e2e-unserved-cancel", "RunsAPI/CancelRun", `{"runId":"run-e2e-unserved-cancel"}`},
+		{"run-e2e-unserved-delete", "ResourcesAPI/Delete", `{"ref":"run/run-e2e-unserved-delete"}`},
+	} {
+		unservedParams, _ := json.Marshal(map[string]any{
+			"agentId": agentId, "markerDir": t.TempDir(), "keep": time.Second,
+			"volumeName": "graphene-" + how.name + "-" + runId, "artifactName": "e2e-report-unserved", "hold": time.Duration(0),
+		})
+		start, _ := json.Marshal(map[string]any{"runId": how.name, "pipeline": "e2e", "params": base64.StdEncoding.EncodeToString(unservedParams)})
+		if resp := doJSON(ctx, t, http.MethodPost,
+			"http://"+doorAddr+"/graphene.management.v1.RunsAPI/StartRun", adminToken, start); resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			t.Fatalf("start the unserved run: %s: %s", resp.Status, raw)
+		} else {
+			_ = resp.Body.Close()
+		}
+		if resp := doJSON(ctx, t, http.MethodPost,
+			"http://"+doorAddr+"/graphene.management.v1."+how.api, adminToken, []byte(how.body)); resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			t.Fatalf("%s the unserved run: %s: %s", how.api, resp.Status, raw)
+		} else {
+			_ = resp.Body.Close()
+		}
+		awaitTrue(ctx, t, "the unserved run "+how.name+" is ended", func() bool {
+			resp := doJSON(ctx, t, http.MethodPost,
+				"http://"+doorAddr+"/graphene.management.v1.RunsAPI/GetRun", adminToken, []byte(`{"runId":"`+how.name+`"}`))
+			defer func() { _ = resp.Body.Close() }()
+			var out struct {
+				Status string `json:"status"`
+			}
+			return json.NewDecoder(resp.Body).Decode(&out) == nil && out.Status == "terminated"
+		})
+	}
+
 	// The stop is the price of every restart: nothing the door held may
 	// hold the process — the server is one pod by design, and for as
 	// long as it stops no agent, executor or console reaches anything.
