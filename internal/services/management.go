@@ -440,14 +440,15 @@ func (m *Management) RunResult(ctx context.Context, creq *connect.Request[manage
 	return connect.NewResponse(&managementv1.RunResultResponse{Result: close.Result, Error: close.Error}), nil
 }
 
-// CancelRun asks the run to stop; the guaranteed-teardown path runs.
+// CancelRun asks the run to stop; the guaranteed-teardown path runs. A
+// run nobody serves has no task to carry a cancel out and is ended here.
 func (m *Management) CancelRun(ctx context.Context, creq *connect.Request[managementv1.CancelRunRequest]) (*connect.Response[managementv1.CancelRunResponse], error) {
 	req := creq.Msg
 	b, err := m.allow(ctx, authz.VerbInvoke, authz.KindRun)
 	if err != nil {
 		return nil, err
 	}
-	if err := b.Client.CancelWorkflow(ctx, "run/"+req.GetRunId(), ""); err != nil {
+	if _, err := worker.CancelRun(ctx, b.Client, req.GetRunId()); err != nil {
 		return nil, temporalStatus(err, codes.Unavailable)
 	}
 	return connect.NewResponse(&managementv1.CancelRunResponse{}), nil
@@ -944,11 +945,13 @@ type cascader interface {
 }
 
 // deleteRun ends a run. A running one is cancelled and tears its own
-// resources down on the way out. One that is over — completed, failed,
-// terminated by hand or by Temporal's history limit — has nothing left
-// to cancel: what it left behind is taken down from here, the cascade
-// walking a run's closed records too. Until it did, a run whose teardown
-// had hung could never be finished through the API.
+// resources down on the way out; one that nobody serves cannot even do
+// that, so the cancel ends it and what it left is taken down from here.
+// A run that is over — completed, failed, terminated by hand or by
+// Temporal's history limit — has nothing left to cancel: what it left
+// behind is taken down the same way, the cascade walking a run's closed
+// records too. Until it did, a run whose teardown had hung could never
+// be finished through the API.
 //
 // The run's status decides, never the cancel's answer: Temporal accepts
 // a cancel for a closed run as a no-op and answers success, so a delete
@@ -958,9 +961,17 @@ func deleteRun(ctx context.Context, c client.Client, cas cascader, runId string,
 	if err != nil {
 		return temporalStatus(err, codes.FailedPrecondition)
 	}
-	if d.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
-		logf("run cancelled: it tears its own resources down")
-		return c.CancelWorkflow(ctx, "run/"+runId, "")
+	running := d.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING
+	if running {
+		ended, err := worker.CancelRun(ctx, c, runId)
+		if err != nil {
+			return temporalStatus(err, codes.Unavailable)
+		}
+		if !ended {
+			logf("run cancelled: it tears its own resources down")
+			return nil
+		}
+		logf("run cancelled: nothing served it, so the server ended it")
 	}
 	// Minutes, not seconds, and not the caller's patience: machines and
 	// networks go down one by one, and a teardown that began finishes

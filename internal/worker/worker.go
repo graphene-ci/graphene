@@ -135,6 +135,12 @@ type Worker struct {
 	// burialGrace shortens the grace an unserved record is given in a
 	// test; zero is the production value.
 	burialGrace time.Duration
+	// runBurial shortens the grace an unserved run is given in a test;
+	// zero is the production value.
+	runBurial time.Duration
+	// unservedRuns is when each running run's queue was first seen
+	// without a worker. The reaper's tick is its only reader and writer.
+	unservedRuns map[string]time.Time
 	// sweeping lets one dead-run sweep run at a time; sweepWG is waited
 	// for when the tick ends.
 	sweeping atomic.Bool
@@ -451,7 +457,8 @@ func (s *Worker) cancelRuns(ctx context.Context, pipelineId string) error {
 		return err
 	}
 	for _, ex := range list.GetExecutions() {
-		if err := s.deps.Client.CancelWorkflow(ctx, ex.GetExecution().GetWorkflowId(), ""); err != nil {
+		runId, _ := cutPrefix(ex.GetExecution().GetWorkflowId(), "run/")
+		if _, err := CancelRun(ctx, s.deps.Client, runId); err != nil {
 			s.deps.Log.Warn("cancel-previous", xlog.String("workflow", ex.GetExecution().GetWorkflowId()), xlog.Err(err))
 		}
 	}
@@ -1721,8 +1728,8 @@ func (s *Worker) cascadeOne(ctx context.Context, c *cascadeWalk, child string, c
 	// signal, and it owns its OWN subtree which its cleanup interceptor
 	// tears down. Cancel it and let its own cascade run; recursing or
 	// delete-signalling here would race that cleanup.
-	if strings.HasPrefix(child, "run/") {
-		if err := s.deps.Client.CancelWorkflow(ctx, child, ""); err != nil && !alreadyGone(err) {
+	if runId, isRun := cutPrefix(child, "run/"); isRun {
+		if _, err := CancelRun(ctx, s.deps.Client, runId); err != nil && !alreadyGone(err) {
 			return fmt.Errorf("cancel child run %s: %w", child, err)
 		}
 		return nil
@@ -1867,6 +1874,12 @@ const burialGrace = 5 * time.Minute
 // as serving: Temporal remembers a poller for a while after it stopped.
 const pollerFreshness = time.Minute
 
+// runBurialGrace is how long a run's queue may go unserved before the run
+// is buried. A run's worker legitimately comes late — a machine is being
+// made, an image is being pulled — so a run gets longer than a record,
+// whose worker is either there or has nowhere to come from.
+const runBurialGrace = time.Hour
+
 // awaitClosed polls until the workflow execution is no longer running.
 // The finalize semantics live in the entity itself; a closed workflow
 // means the lifecycle — including teardown — has run its course.
@@ -1958,6 +1971,44 @@ func freshPoller(pollers []*taskqueue.PollerInfo) bool {
 		}
 	}
 	return false
+}
+
+// QueuePolled reports whether a worker serves the queue: Temporal
+// remembers a queue's pollers for minutes after their last poll, so a
+// queue with none has not been served for that long. It is asked of
+// the list of pollers and not of how fresh one is — an idle worker sits
+// in a long poll, and its last access ages for as long as that poll
+// lasts, so a fresh-only reading would now and then call a served queue
+// unserved. A queue Temporal cannot describe counts as served: nothing
+// is ended on doubt.
+func QueuePolled(ctx context.Context, c client.Client, queue string) bool {
+	tq, err := c.DescribeTaskQueue(ctx, queue, enums.TASK_QUEUE_TYPE_WORKFLOW)
+	return err != nil || len(tq.GetPollers()) > 0
+}
+
+// CancelRun asks a run to stop and says whether it ended the run itself.
+// The run's worker carries a cancel out, as a task of the run's own
+// workflow. A run nobody serves has no worker to do it: Temporal accepts
+// the cancel all the same, and it sits in the history forever — a run
+// whose worker never came was still "running" three months later, its
+// cancel asked for three minutes after start. Such a run is ended on
+// the spot, with the reason on it; what it left behind is the dead-run
+// sweep's. One whose worker may still be there is left to it.
+func CancelRun(ctx context.Context, c client.Client, runId string) (bool, error) {
+	workflowId := "run/" + runId
+	if err := c.CancelWorkflow(ctx, workflowId, ""); err != nil {
+		return false, err
+	}
+	if QueuePolled(ctx, c, wire.RunQueue(id.RunId(runId))) {
+		return false, nil
+	}
+	const reason = "cancelled: no worker served the run to carry the cancel out"
+	err := c.TerminateWorkflow(ctx, workflowId, "", reason)
+	var gone *serviceerror.NotFound
+	if errors.As(err, &gone) {
+		return false, nil // closed between the two: the cancel reached a worker after all
+	}
+	return err == nil, err
 }
 
 // bury closes a record nobody serves. What it made stays where it is —
@@ -2203,6 +2254,9 @@ loop:
 			}
 		}
 		s.resurrectExecutors(ctx)
+		// Abandoned runs first: one that is buried here is a dead run for
+		// the sweep that follows, which takes down what it left.
+		s.sweepAbandonedRuns(ctx)
 		s.sweepDeadRuns(ctx)
 	}
 	s.sweepWG.Wait() // a teardown that began is not abandoned with the tick
@@ -2331,6 +2385,66 @@ func (s *Worker) entityInfos(ctx context.Context, query string) ([]*workflowpb.W
 			return out, nil
 		}
 	}
+}
+
+// sweepAbandonedRuns buries runs nobody serves. Everything that ends a
+// run is a task of the run's own workflow — its teardown, a cancel — so
+// with no worker on its queue a cancel is accepted and never carried
+// out, and the run stays "running" for good: holding its pipeline's
+// concurrency and every listing (a run sat three months that way, its
+// cancel requested three minutes after start). The clock starts when
+// the queue is first seen unserved, and a worker that comes resets it;
+// it has to run out between two of the reaper's ticks, so one reading
+// that misses a worker ends nothing.
+// What a buried run left behind is the dead-run sweep's.
+func (s *Worker) sweepAbandonedRuns(ctx context.Context) {
+	infos, err := s.entityInfos(ctx, "ExecutionStatus = 'Running' AND EntityKind = 'run'")
+	if err != nil {
+		s.deps.Log.Warn("abandoned-run scan failed", xlog.Err(err))
+		return
+	}
+	if s.unservedRuns == nil {
+		s.unservedRuns = map[string]time.Time{}
+	}
+	grace := s.runBurialWait()
+	live := map[string]bool{}
+	for _, info := range infos {
+		run := info.GetExecution()
+		live[run.GetWorkflowId()] = true
+		runId, ok := cutPrefix(run.GetWorkflowId(), "run/")
+		if !ok || QueuePolled(ctx, s.deps.Client, wire.RunQueue(id.RunId(runId))) {
+			delete(s.unservedRuns, run.GetWorkflowId())
+			continue
+		}
+		since, seen := s.unservedRuns[run.GetWorkflowId()]
+		if !seen {
+			s.unservedRuns[run.GetWorkflowId()] = time.Now()
+			continue
+		}
+		if time.Since(since) < grace {
+			continue
+		}
+		queue := wire.RunQueue(id.RunId(runId))
+		if err := s.bury(ctx, run.GetWorkflowId(), run.GetRunId(), queue, grace); err != nil {
+			s.deps.Log.Error("run burial", xlog.String("record", run.GetWorkflowId()), xlog.Err(err))
+			continue
+		}
+		delete(s.unservedRuns, run.GetWorkflowId())
+	}
+	for workflowId := range s.unservedRuns {
+		if !live[workflowId] {
+			delete(s.unservedRuns, workflowId)
+		}
+	}
+}
+
+// runBurialWait is the grace this worker gives an unserved run; a test
+// shortens it through the field.
+func (s *Worker) runBurialWait() time.Duration {
+	if s.runBurial > 0 {
+		return s.runBurial
+	}
+	return runBurialGrace
 }
 
 // sweepDeadRuns finishes what a run could not: a run whose workflow is
