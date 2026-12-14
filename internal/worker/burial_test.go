@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -35,6 +37,16 @@ type burialClient struct {
 	// runStatus is how Temporal answers for a run's workflow; a run not
 	// named here is running.
 	runStatus map[string]enums.WorkflowExecutionStatus
+	// runErr is Temporal's failure to answer for a run, by run id.
+	runErr map[string]error
+	// history of a record by workflow id, for the brick check; a record
+	// missing here has none, and historyErr makes Temporal fail to hand
+	// it over.
+	history    map[string][]*historypb.HistoryEvent
+	historyErr map[string]error
+	// closesAfter overrides how many describes a signalled record
+	// survives: a teardown that takes long.
+	closesAfter map[string]int
 	// pollers of a queue by name; a queue missing here is polled live.
 	pollers map[string][]*taskqueue.PollerInfo
 
@@ -101,7 +113,13 @@ func ownerAttributes(owner string) *commonpb.SearchAttributes {
 func (c *burialClient) DescribeWorkflowExecution(_ context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if runId, isRun := strings.CutPrefix(workflowID, "run/"); isRun {
+	if runId, isRun := strings.CutPrefix(workflowID, "run/"); isRun || strings.HasPrefix(workflowID, "stand/") {
+		if strings.HasPrefix(workflowID, "stand/") {
+			runId = workflowID // a stand is keyed by its whole id
+		}
+		if err := c.runErr[runId]; err != nil {
+			return nil, err
+		}
 		status := c.runStatus[runId]
 		if status == enums.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED {
 			status = enums.WORKFLOW_EXECUTION_STATUS_RUNNING
@@ -142,6 +160,27 @@ func (c *burialClient) DescribeWorkflowExecution(_ context.Context, workflowID, 
 	}}, nil
 }
 
+func (c *burialClient) GetWorkflowHistory(_ context.Context, workflowID, _ string, _ bool, _ enums.HistoryEventFilterType) client.HistoryEventIterator {
+	return &historyIterator{events: c.history[workflowID], err: c.historyErr[workflowID]}
+}
+
+// historyIterator is a record's history as Temporal hands it over.
+type historyIterator struct {
+	events []*historypb.HistoryEvent
+	err    error
+}
+
+func (it *historyIterator) HasNext() bool { return it.err != nil || len(it.events) > 0 }
+
+func (it *historyIterator) Next() (*historypb.HistoryEvent, error) {
+	if it.err != nil {
+		return nil, it.err
+	}
+	ev := it.events[0]
+	it.events = it.events[1:]
+	return ev, nil
+}
+
 func (c *burialClient) DescribeTaskQueue(_ context.Context, queue string, _ enums.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -160,6 +199,9 @@ func (c *burialClient) SignalWorkflow(_ context.Context, workflowID, _ string, s
 			c.closing = map[string]int{}
 		}
 		c.closing[workflowID] = 3
+		if n, ok := c.closesAfter[workflowID]; ok {
+			c.closing[workflowID] = n
+		}
 	}
 	return nil
 }
@@ -339,6 +381,7 @@ func TestSweepTakesDownWhatADeadRunLeft(t *testing.T) {
 			"docker/r1-db-1-pg": machineQueue,
 			"docker/live-pg":    wire.AgentRunQueue("other", "live"),
 			"docker/on-stand":   wire.AgentRunQueue("other", "r9"),
+			"stand/s":           wire.ServerQueue,
 		},
 		owner: map[string]string{
 			"agent/db":          "run/r1",
@@ -356,8 +399,45 @@ func TestSweepTakesDownWhatADeadRunLeft(t *testing.T) {
 	require.Equal(t, map[string]string{
 		"docker/live-pg":  wire.AgentRunQueue("other", "live"),
 		"docker/on-stand": wire.AgentRunQueue("other", "r9"),
+		"stand/s":         wire.ServerQueue,
 	}, c.open)
 	require.ElementsMatch(t, []string{"docker/r1-db-1-pg", "agent/db"}, c.signals)
+}
+
+// Whether a run is over is Temporal's to say, and how it fails to say
+// matters. A run purged past the retention is not found, and it is over:
+// its records are leftovers like any dead run's, and were kept forever
+// while "not found" read as doubt. Any other failure is doubt, and
+// nothing is taken down on it.
+func TestSweepTakesDownWhatAPurgedRunLeft(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		status map[string]enums.WorkflowExecutionStatus
+		err    error
+		swept  bool
+	}{
+		{name: "running"},
+		{name: "closed, its status still readable",
+			status: map[string]enums.WorkflowExecutionStatus{"r1": enums.WORKFLOW_EXECUTION_STATUS_TERMINATED}, swept: true},
+		{name: "closed past the retention: not found", err: serviceerror.NewNotFound("workflow execution not found"), swept: true},
+		{name: "Temporal cannot answer: not taken down on doubt", err: serviceerror.NewUnavailable("temporal is away")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &burialClient{
+				open:      map[string]string{"docker/r1-db-1-pg": wire.RunQueue("r1")},
+				owner:     map[string]string{"docker/r1-db-1-pg": "run/r1"},
+				runStatus: tc.status,
+				runErr:    map[string]error{"r1": tc.err},
+			}
+			w := &Worker{deps: Deps{Client: c, Log: xlog.New(xlog.NopCore{})}, burialGrace: 40 * time.Millisecond}
+			w.sweepDeadRuns(context.Background())
+			w.sweepWG.Wait()
+			require.Equal(t, !tc.swept, c.open["docker/r1-db-1-pg"] != "", "the record is alive only when its run may be open")
+			require.Equal(t, tc.swept, len(c.signals) == 1, "signals: %v", c.signals)
+		})
+	}
 }
 
 // With every run alive the sweep starts nothing.
@@ -400,4 +480,111 @@ func TestAwaitEndsWithTheRecordItDeleted(t *testing.T) {
 	require.Equal(t, map[string]string{"agent/db": wire.ServerQueue}, c.open)
 	require.Equal(t, "run-two", c.runOf("agent/db"))
 	require.Equal(t, []string{"agent/db"}, c.signals, "the delete was sent once, to the first record")
+}
+
+// taskEvent is one workflow task event of a record's history.
+func taskEvent(kind enums.EventType, at time.Time) *historypb.HistoryEvent {
+	return &historypb.HistoryEvent{EventTime: timestamppb.New(at), EventType: kind}
+}
+
+// served returns a worker whose queue the server serves, as every
+// server-owned record's is.
+func served(t *testing.T) (*burialClient, *Worker) {
+	t.Helper()
+	c := &burialClient{pollers: map[string][]*taskqueue.PollerInfo{wire.ServerQueue: {pollerAgo(time.Second)}}}
+	return c, &Worker{deps: Deps{Client: c, Log: xlog.New(xlog.NopCore{})}, burialGrace: 40 * time.Millisecond}
+}
+
+// A record that cannot replay its own history fails every workflow task,
+// on a queue that is served like any other. Its delete would wait
+// forever, and with it every teardown that waits on the record. A grace
+// after the delete, with a task failed since and none completed, it is
+// buried, with the reason on it.
+func TestDeletingABrickedRecordBuriesIt(t *testing.T) {
+	t.Parallel()
+	c, w := served(t)
+	c.open = map[string]string{"stand/s": wire.ServerQueue}
+	c.stubborn = map[string]bool{"stand/s": true}
+	c.history = map[string][]*historypb.HistoryEvent{"stand/s": {
+		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, time.Now().Add(-time.Hour)),
+		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_FAILED, time.Now().Add(time.Second)),
+	}}
+	require.NoError(t, w.DeleteOne(context.Background(), "stand/s"))
+	require.Equal(t, []string{"stand/s buried: its workflow task kept failing after the delete"}, c.terminated)
+}
+
+// A teardown that takes long is waited for as long as it takes. The
+// record's tasks complete, and a failure it recovered from is past.
+func TestALongTeardownIsWaitedFor(t *testing.T) {
+	t.Parallel()
+	c, w := served(t)
+	c.open = map[string]string{"docker/slow": wire.ServerQueue}
+	c.closesAfter = map[string]int{"docker/slow": 40} // several graces of waiting
+	c.history = map[string][]*historypb.HistoryEvent{"docker/slow": {
+		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_FAILED, time.Now().Add(-time.Hour)),
+		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, time.Now().Add(-time.Minute)),
+		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, time.Now().Add(time.Second)),
+	}}
+	require.NoError(t, w.DeleteOne(context.Background(), "docker/slow"))
+	require.Empty(t, c.terminated, "a record whose tasks complete is not buried, however long it takes")
+	require.NotContains(t, c.open, "docker/slow")
+}
+
+// A history Temporal cannot hand over buries nothing: the record is
+// waited for until the waiter gives up.
+func TestABrickIsNotReadFromAFailedHistory(t *testing.T) {
+	t.Parallel()
+	c, w := served(t)
+	c.open = map[string]string{"stand/s": wire.ServerQueue}
+	c.stubborn = map[string]bool{"stand/s": true}
+	c.historyErr = map[string]error{"stand/s": errors.New("persistence is away")}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, w.DeleteOne(ctx, "stand/s"), context.DeadlineExceeded, "a record whose history cannot be read is waited for, not buried")
+	require.Empty(t, c.terminated)
+}
+
+// What a stand that is over still holds is taken down, as what a dead run
+// holds is: a stand that cannot replay its history is buried, and its
+// holdings would otherwise stay for good (one on production held 521
+// artifact records for three months). A stand that is alive is not
+// touched, and neither is a record some other owner owns.
+func TestSweepTakesDownWhatADeadStandLeft(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		status map[string]enums.WorkflowExecutionStatus
+		err    error
+		swept  bool
+	}{
+		{name: "alive"},
+		{name: "terminated: its status still readable",
+			status: map[string]enums.WorkflowExecutionStatus{"stand/s": enums.WORKFLOW_EXECUTION_STATUS_TERMINATED}, swept: true},
+		{name: "closed past the retention: not found", err: serviceerror.NewNotFound("workflow execution not found"), swept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &burialClient{
+				open: map[string]string{
+					"docker/on-stand": wire.ServerQueue,
+					"docker/mine":     wire.ServerQueue,
+				},
+				owner:     map[string]string{"docker/on-stand": "stand/s", "docker/mine": "pipeline/p"},
+				runStatus: tc.status,
+				runErr:    map[string]error{"stand/s": tc.err},
+			}
+			if tc.status == nil && tc.err == nil {
+				c.open["stand/s"] = wire.ServerQueue
+			}
+			w := &Worker{deps: Deps{Client: c, Log: xlog.New(xlog.NopCore{})}, burialGrace: 40 * time.Millisecond}
+			w.sweepDeadRuns(context.Background())
+			w.sweepWG.Wait()
+			if tc.swept {
+				require.Equal(t, []string{"docker/on-stand"}, c.signals)
+			} else {
+				require.Empty(t, c.signals)
+			}
+			require.Contains(t, c.open, "docker/mine", "a record a pipeline owns is not swept")
+		})
+	}
 }

@@ -1884,10 +1884,14 @@ const runBurialGrace = time.Hour
 // The finalize semantics live in the entity itself; a closed workflow
 // means the lifecycle — including teardown — has run its course.
 //
-// The wait is bounded by service, not by time: a record whose queue no
-// worker has polled for the burial grace is buried — terminated, with
-// the reason on it — because nothing that waits on it would ever end
-// otherwise. A record that is served is waited for as long as it takes.
+// The wait is bounded by service, not by time, and a record that cannot
+// go on is buried — terminated, with the reason on it — because nothing
+// that waits on it would ever end otherwise. Two kinds cannot: a record
+// whose queue no worker has polled for the burial grace, and a record
+// whose workflow tasks have failed since the delete and none completed —
+// one that cannot replay its own history answers every task that way,
+// whatever serves its queue. A record that is served and still runs is
+// waited for as long as it takes.
 //
 // runId is the record's own run, read before the delete was sent: the
 // wait follows that run, not the name. A record of the same name born
@@ -1900,6 +1904,9 @@ func (s *Worker) awaitClosed(ctx context.Context, workflowId, runId string) erro
 		queue    string        // the record's queue, once known
 		unserved time.Time     // since when no worker polled it
 		since    time.Duration // since the queue was last looked at
+		waiting  time.Duration // since the record has been waited for
+		looked   = grace       // since the record's workflow tasks were read
+		began    = time.Now()
 	)
 	for {
 		d, err := s.deps.Client.DescribeWorkflowExecution(ctx, workflowId, runId)
@@ -1928,6 +1935,8 @@ func (s *Worker) awaitClosed(ctx context.Context, workflowId, runId string) erro
 			queue = info.GetTaskQueue()
 		}
 		since += tick
+		waiting += tick
+		looked += tick
 		if queue != "" && queue != wire.ServerQueue && since >= grace/10 {
 			since = 0
 			served, err := s.deps.Client.DescribeTaskQueue(ctx, queue, enums.TASK_QUEUE_TYPE_WORKFLOW)
@@ -1937,7 +1946,16 @@ func (s *Worker) awaitClosed(ctx context.Context, workflowId, runId string) erro
 			case unserved.IsZero():
 				unserved = time.Now()
 			case time.Since(unserved) >= grace:
-				return s.bury(ctx, workflowId, runId, queue, grace)
+				return s.bury(ctx, workflowId, runId, "no worker polled "+queue+" for "+grace.String())
+			}
+		}
+		// Still open a grace after the delete, on a queue that is served:
+		// it may be a record that cannot run at all. Its history is read
+		// once a grace, not every tick.
+		if waiting >= grace && looked >= grace {
+			looked = 0
+			if workflowTaskStuck(ctx, s.deps.Client, workflowId, runId, began) {
+				return s.bury(ctx, workflowId, runId, "its workflow task kept failing after the delete")
 			}
 		}
 		select {
@@ -1946,6 +1964,31 @@ func (s *Worker) awaitClosed(ctx context.Context, workflowId, runId string) erro
 		case <-time.After(tick):
 		}
 	}
+}
+
+// workflowTaskStuck reports whether the record's workflow tasks have
+// failed since the wait began and none has completed since: a record
+// that cannot replay its own history answers every task that way, for
+// good, and no worker can serve it out. A record that cannot be read is
+// not stuck: nothing is buried on doubt.
+func workflowTaskStuck(ctx context.Context, c client.Client, workflowId, runId string, since time.Time) bool {
+	it := c.GetWorkflowHistory(ctx, workflowId, runId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var completed, failed time.Time
+	for it.HasNext() {
+		ev, err := it.Next()
+		if err != nil {
+			return false
+		}
+		kind := ev.GetEventType()
+		isFailure := kind == enums.EVENT_TYPE_WORKFLOW_TASK_FAILED || kind == enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT
+		switch {
+		case kind == enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
+			completed = ev.GetEventTime().AsTime()
+		case isFailure:
+			failed = ev.GetEventTime().AsTime()
+		}
+	}
+	return failed.After(since) && !completed.After(since)
 }
 
 // burialWait is the grace this worker gives an unserved record; a test
@@ -2011,18 +2054,20 @@ func CancelRun(ctx context.Context, c client.Client, runId string) (bool, error)
 	return err == nil, err
 }
 
-// bury closes a record nobody serves. What it made stays where it is —
-// on a machine that went away there is nothing left to remove — and the
-// record says why it ended, instead of holding every teardown that
-// waits on it.
-func (s *Worker) bury(ctx context.Context, workflowId, runId, queue string, grace time.Duration) error {
-	reason := "buried: no worker polled " + queue + " for " + grace.String()
+// bury closes a record that cannot go on — nobody serves its queue, or
+// its workflow task keeps failing — with the reason on it. What it made
+// is left to the sweeps for dead owners: what it owned is taken down as
+// leftovers of an owner that is over, and on a machine that went away
+// there is nothing left to remove. The record says why it ended, instead
+// of holding every teardown that waits on it.
+func (s *Worker) bury(ctx context.Context, workflowId, runId, why string) error {
+	reason := "buried: " + why
 	if err := s.deps.Client.TerminateWorkflow(ctx, workflowId, runId, reason); err != nil && !alreadyGone(err) {
 		return fmt.Errorf("bury %s: %w", workflowId, err)
 	}
-	s.deps.Log.Warn("record buried: nothing served its queue",
-		xlog.String("record", workflowId), xlog.String("queue", queue))
-	obs.Error(obs.WithEntity(ctx, workflowId), "record buried: no worker served its queue", obs.Str("queue", queue))
+	s.deps.Log.Warn("record buried: it cannot go on",
+		xlog.String("record", workflowId), xlog.String("reason", reason))
+	obs.Error(obs.WithEntity(ctx, workflowId), "record buried: it cannot go on", obs.Str("reason", reason))
 	return nil
 }
 
@@ -2425,7 +2470,7 @@ func (s *Worker) sweepAbandonedRuns(ctx context.Context) {
 			continue
 		}
 		queue := wire.RunQueue(id.RunId(runId))
-		if err := s.bury(ctx, run.GetWorkflowId(), run.GetRunId(), queue, grace); err != nil {
+		if err := s.bury(ctx, run.GetWorkflowId(), run.GetRunId(), "no worker polled "+queue+" for "+grace.String()); err != nil {
 			s.deps.Log.Error("run burial", xlog.String("record", run.GetWorkflowId()), xlog.Err(err))
 			continue
 		}
@@ -2447,32 +2492,32 @@ func (s *Worker) runBurialWait() time.Duration {
 	return runBurialGrace
 }
 
-// sweepDeadRuns finishes what a run could not: a run whose workflow is
-// over while records of it are still alive died without its teardown —
-// Temporal ends a run at its history limit exactly so — and its machines
+// sweepDeadRuns finishes what a run or a stand could not: an owner whose
+// workflow is over while records of it are still alive went without its
+// teardown — Temporal ends a run at its history limit exactly so, and a
+// record that cannot replay its history is buried — and its machines
 // would stay up until someone deleted them by hand. The same cascade
-// the run's own cleanup runs takes them down.
+// the owner's own cleanup runs takes them down. Runs and stands are the
+// owners that hold things; a pipeline's, an agent's, go with them.
 //
-// Only a record the run OWNS directly tells of it: a record handed to a
-// stand is the stand's, and what a dead run's records own goes with them.
-// The teardown is minutes, so it runs beside the tick, one sweep at a
-// time, and is waited for when the tick ends.
+// Only a record the owner OWNS directly tells of it: what a dead owner's
+// records own goes with them. The teardown is minutes, so it runs beside
+// the tick, one sweep at a time, and is waited for when the tick ends.
 func (s *Worker) sweepDeadRuns(ctx context.Context) {
 	infos, err := s.runningEntityInfos(ctx)
 	if err != nil {
-		s.deps.Log.Warn("dead-run scan failed", xlog.Err(err))
+		s.deps.Log.Warn("dead-owner scan failed", xlog.Err(err))
 		return
 	}
-	var dead []id.RunId
-	seen := map[id.RunId]bool{}
+	var dead []string
+	seen := map[string]bool{}
 	for _, info := range infos {
-		raw, isRun := strings.CutPrefix(ownerAttribute(info), "run/")
-		runId := id.RunId(raw)
-		if !isRun || seen[runId] || s.runOpen(ctx, runId) {
+		owner := ownerAttribute(info)
+		if !holdsRecords(owner) || seen[owner] || s.ownerOpen(ctx, owner) {
 			continue
 		}
-		seen[runId] = true
-		dead = append(dead, runId)
+		seen[owner] = true
+		dead = append(dead, owner)
 	}
 	if len(dead) == 0 || !s.sweeping.CompareAndSwap(false, true) {
 		return
@@ -2481,14 +2526,14 @@ func (s *Worker) sweepDeadRuns(ctx context.Context) {
 	go func() {
 		defer s.sweeping.Store(false)
 		defer s.sweepWG.Done()
-		for _, runId := range dead {
+		for _, owner := range dead {
 			if ctx.Err() != nil {
 				return
 			}
-			s.deps.Log.Warn("a run is over with records of it alive: taking them down", xlog.Any("run", runId))
-			if err := s.CascadeDelete(ctx, ref.RunOwner(runId)); err != nil && ctx.Err() == nil {
-				s.deps.Log.Error("the leftovers of a dead run did not all go; the next tick tries again",
-					xlog.Any("run", runId), xlog.Err(err))
+			s.deps.Log.Warn("an owner is over with records of it alive: taking them down", xlog.String("owner", owner))
+			if err := s.CascadeDelete(ctx, ref.OwnerRef(owner)); err != nil && ctx.Err() == nil {
+				s.deps.Log.Error("the leftovers of a dead owner did not all go; the next tick tries again",
+					xlog.String("owner", owner), xlog.Err(err))
 			}
 		}
 	}()
@@ -2558,11 +2603,29 @@ func labelFromAttributes(fields map[string]*commonpb.Payload, key string) string
 	return ""
 }
 
+// holdsRecords says whether an owner is one that holds records between
+// their making and their end — a run or a stand. A pipeline's and an
+// agent's records go with them when they are deleted, and that deletion
+// is a cascade of its own; nothing is swept behind their backs.
+func holdsRecords(owner string) bool {
+	return strings.HasPrefix(owner, "run/") || strings.HasPrefix(owner, "stand/")
+}
+
 // runOpen reports whether the run workflow is still running.
 func (s *Worker) runOpen(ctx context.Context, runId id.RunId) bool {
-	desc, err := s.deps.Client.DescribeWorkflowExecution(ctx, "run/"+string(runId), "")
+	return s.ownerOpen(ctx, "run/"+string(runId))
+}
+
+// ownerOpen reports whether the owner's workflow is still running.
+func (s *Worker) ownerOpen(ctx context.Context, workflowId string) bool {
+	desc, err := s.deps.Client.DescribeWorkflowExecution(ctx, workflowId, "")
 	if err != nil {
-		return true // unknown — do not reap on doubt
+		// Not found is not doubt: a run closed past Temporal's retention
+		// is purged, and it is over all the same — its records are
+		// leftovers like any dead run's. Anything else is unknown, and
+		// nothing is reaped on doubt.
+		var gone *serviceerror.NotFound
+		return !errors.As(err, &gone)
 	}
 	return desc.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING
 }
