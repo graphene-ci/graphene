@@ -211,6 +211,14 @@ const (
 	runRunning   = "running"
 )
 
+// cannotBeAsked says that a record could not be read because it cannot
+// answer: its workflow task is in a failed state, or the question waited
+// for the task's next attempt and timed out.
+func cannotBeAsked(err error) bool {
+	code := connect.CodeOf(err)
+	return code == connect.CodeFailedPrecondition || code == connect.CodeDeadlineExceeded
+}
+
 func runDelete(ctx context.Context, f *cmdutil.Factory, ref string, wait bool) error {
 	d, err := f.Dial()
 	if err != nil {
@@ -221,11 +229,19 @@ func runDelete(ctx context.Context, f *cmdutil.Factory, ref string, wait bool) e
 	// life is over already. A run's life is its execution: deleting one
 	// cancels it, and a finished run stays as history.
 	rec, err := d.Lookup(ctx, ref)
-	if err != nil {
+	// A record whose workflow tasks keep failing cannot be asked what it
+	// is: the door refuses the question while the record's task is in a
+	// failed state, or holds it until the task's next attempt and lets it
+	// time out. Its delete goes to the door all the same — the door buries
+	// it — and nothing known here decides against it; what is lost is one
+	// message, that it was deleted already. Every other failure to read a
+	// record is reported, not deleted past.
+	if err != nil && !cannotBeAsked(err) {
 		return err
 	}
 	isRun := strings.HasPrefix(ref, "run/")
 	switch {
+	case err != nil: // it cannot be asked: the door answers
 	case isRun && rec.GetPhase() != runRunning:
 		fmt.Fprintf(cmdutil.Out, "%s: already finished (%s) — nothing to cancel, the record stays as history\n", ref, rec.GetPhase())
 		return nil
@@ -248,7 +264,21 @@ func runDelete(ctx context.Context, f *cmdutil.Factory, ref string, wait bool) e
 			if connect.CodeOf(err) == connect.CodeNotFound {
 				break
 			}
-			return fmt.Errorf("wait: %w", err)
+			// One that cannot be asked is on its way out: the door is
+			// burying it, which takes its grace.
+			if cannotBeAsked(err) {
+				resp = nil
+			} else {
+				return fmt.Errorf("wait: %w", err)
+			}
+		}
+		if resp == nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2 * time.Second):
+				continue
+			}
 		}
 		if resp.Msg.GetResource().GetPhase() == "deleted" {
 			break
