@@ -21,6 +21,8 @@ import (
 	"go.temporal.io/sdk/converter"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/graphene-ci/graphene/internal/infrastructure/blob"
+	"github.com/graphene-ci/graphene/internal/ops"
 	"github.com/graphene-ci/pipeline/pkg/ref"
 	"github.com/graphene-ci/pipeline/pkg/wire"
 )
@@ -587,4 +589,47 @@ func TestSweepTakesDownWhatADeadStandLeft(t *testing.T) {
 			require.Contains(t, c.open, "docker/mine", "a record a pipeline owns is not swept")
 		})
 	}
+}
+
+// startEvent is the first event of a record's history: the spec it was
+// started with.
+func startEvent(t *testing.T, spec any) *historypb.HistoryEvent {
+	t.Helper()
+	payload, err := converter.GetDefaultDataConverter().ToPayload(map[string]any{"spec": spec})
+	require.NoError(t, err)
+	return &historypb.HistoryEvent{
+		EventTime: timestamppb.Now(),
+		EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+			WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+				Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload}},
+			},
+		},
+	}
+}
+
+// What a record made on a machine leaves behind is not the server's to
+// remove. An artifact's bytes are: a buried artifact record takes them
+// with it, read from the first event of its history, which needs no
+// worker.
+func TestABuriedArtifactTakesItsBytes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := blob.NewFS(t.TempDir())
+	_, err := store.Put(ctx, "ns", "blobs/report", strings.NewReader("the report"))
+	require.NoError(t, err)
+	c, w := served(t)
+	c.open = map[string]string{"artifact/report": wire.ServerQueue}
+	c.stubborn = map[string]bool{"artifact/report": true}
+	c.history = map[string][]*historypb.HistoryEvent{"artifact/report": {
+		startEvent(t, map[string]any{"blob": map[string]string{"location": "blobs/report", "digest": "sha256:00"}}),
+		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, time.Now().Add(-time.Hour)),
+		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_FAILED, time.Now().Add(time.Second)),
+	}}
+	w.deps.ArtifactOps = ops.NewArtifactOps("ns", store)
+	require.NoError(t, w.DeleteOne(ctx, "artifact/report"))
+	require.Len(t, c.terminated, 1)
+	exists, err := store.Exists(ctx, "ns", "blobs/report")
+	require.NoError(t, err)
+	require.False(t, exists, "the bytes of a buried artifact stay for nothing")
 }

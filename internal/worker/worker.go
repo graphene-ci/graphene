@@ -2065,10 +2065,51 @@ func (s *Worker) bury(ctx context.Context, workflowId, runId, why string) error 
 	if err := s.deps.Client.TerminateWorkflow(ctx, workflowId, runId, reason); err != nil && !alreadyGone(err) {
 		return fmt.Errorf("bury %s: %w", workflowId, err)
 	}
+	s.takeArtifactBytes(ctx, workflowId, runId)
 	s.deps.Log.Warn("record buried: it cannot go on",
 		xlog.String("record", workflowId), xlog.String("reason", reason))
 	obs.Error(obs.WithEntity(ctx, workflowId), "record buried: it cannot go on", obs.Str("reason", reason))
 	return nil
+}
+
+// takeArtifactBytes removes what a buried artifact record kept. An
+// artifact's bytes are the server's own to keep, unlike what a record
+// made on a machine: buried without its finalizer, the record would
+// leave them for good. Where it keeps them is in the first event of its
+// history, which needs no worker to read.
+func (s *Worker) takeArtifactBytes(ctx context.Context, workflowId, runId string) {
+	name, ok := cutPrefix(workflowId, "artifact/")
+	if !ok || s.deps.ArtifactOps == nil {
+		return
+	}
+	var input struct {
+		Spec struct {
+			Blob ref.BlobRef `json:"blob"`
+		} `json:"spec"`
+	}
+	it := s.deps.Client.GetWorkflowHistory(ctx, workflowId, runId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var location string
+	for it.HasNext() {
+		ev, err := it.Next()
+		if err != nil {
+			break
+		}
+		if ev.GetEventType() != enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
+			continue
+		}
+		payloads := ev.GetWorkflowExecutionStartedEventAttributes().GetInput().GetPayloads()
+		if len(payloads) == 1 && converter.GetDefaultDataConverter().FromPayload(payloads[0], &input) == nil {
+			location = input.Spec.Blob.Location
+		}
+		break
+	}
+	if location == "" {
+		s.deps.Log.Warn("a buried artifact's bytes were not found to remove", xlog.String("record", workflowId))
+		return
+	}
+	if err := s.deps.ArtifactOps.Delete(ctx, id.ArtifactId(name), ref.BlobRef{Location: location}); err != nil {
+		s.deps.Log.Error("a buried artifact's bytes stayed", xlog.String("record", workflowId), xlog.Err(err))
+	}
 }
 
 // ensureContainer brings the (machine × run) worker container up on the
