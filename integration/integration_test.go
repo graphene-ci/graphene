@@ -94,6 +94,7 @@ func TestFullContour(t *testing.T) {
 	bins := t.TempDir()
 	agentBin := build(t, bins, "graphene-agent", filepath.Join("..", "..", "agent"), "./cmd/graphene-agent")
 	pipelineBin := build(t, bins, "testpipeline", "", "github.com/graphene-ci/graphene/integration/testpipeline")
+	ctlBin := build(t, bins, "graphenectl", "", "github.com/graphene-ci/graphene/cmd/graphenectl")
 
 	// The server: one gRPC door (agents + Temporal proxy), one HTTP door.
 	doorAddr := freeAddr(t)
@@ -722,11 +723,13 @@ func TestFullContour(t *testing.T) {
 			!agentServes(agentData, deadStand)
 	})
 
-	// A stand that cannot run is deleted all the same, through the door.
-	// The door asks a stand first whether it is leased, and a stand whose
-	// history does not replay under the current code cannot answer. It
-	// holds no lease then, and its delete buries it. On production one
-	// such stand refused its own delete before any signal was sent.
+	// A stand that cannot run is deleted all the same, by the person's
+	// own way in: graphenectl. It reads the record first, and the door
+	// asks a stand whether it is leased; a stand whose history does not
+	// replay under the current code cannot answer either. The client
+	// goes on, the stand holds no lease then, and its delete buries it.
+	// On production one such stand refused its delete twice: once in the
+	// client, once in the door, each proven too narrow to see it.
 	const brickedStand, brickQueue = "stand/e2e-brick", "brick"
 	brickWorker := func(replaying bool) worker.Worker {
 		w := worker.New(srv.Client(), brickQueue, worker.Options{StickyScheduleToStartTimeout: 0})
@@ -762,14 +765,17 @@ func TestFullContour(t *testing.T) {
 		time.Sleep(time.Second)
 		return false
 	})
-	if resp := doJSON(ctx, t, http.MethodPost,
-		"http://"+doorAddr+"/graphene.management.v1.ResourcesAPI/Delete", adminToken,
-		[]byte(`{"ref":"`+brickedStand+`"}`)); resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		t.Fatalf("delete the stand that cannot run: %s: %s", resp.Status, raw)
-	} else {
-		_ = resp.Body.Close()
+	ctlConfig := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(ctlConfig, []byte(fmt.Sprintf(
+		"current: e2e\ncontexts:\n  e2e:\n    server: %s\n    token: %s\n    namespace: default\n    insecure: true\n",
+		doorAddr, adminToken)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctl := exec.CommandContext(ctx, ctlBin, "--config", ctlConfig, "delete", "--wait", brickedStand) //nolint:gosec // test runs the client it just built
+	if out, err := ctl.CombinedOutput(); err != nil {
+		t.Fatalf("graphenectl delete the stand that cannot run: %v\n%s", err, out)
+	} else if !strings.Contains(string(out), brickedStand+": deleted") {
+		t.Fatalf("graphenectl delete the stand that cannot run said: %s", out)
 	}
 	d, err := srv.Client().DescribeWorkflowExecution(ctx, brickedStand, "")
 	if err != nil {
