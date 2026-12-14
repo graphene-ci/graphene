@@ -11,6 +11,8 @@ package standflow
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -307,7 +309,7 @@ func New(tick time.Duration) *entdefine.Definition[Spec, State] {
 		entdefine.WithReconcileEvery[Spec, State](tick, expireTick),
 		// Deleting the stand releases everything it still holds.
 		entdefine.WithFinalize[Spec, State](func(ctx workflow.Context, st *State) error {
-			for held := range st.Holdings {
+			for _, held := range holdings(st) {
 				if err := cascade(ctx, held); err != nil {
 					return err
 				}
@@ -373,9 +375,7 @@ func New(tick time.Duration) *entdefine.Definition[Spec, State] {
 			}
 			targets = append(targets, string(cmd.Ref))
 		} else {
-			for key := range st.Holdings {
-				targets = append(targets, key)
-			}
+			targets = holdings(st)
 		}
 		for _, held := range targets {
 			if err := cascade(ctx, held); err != nil {
@@ -445,6 +445,18 @@ func New(tick time.Duration) *entdefine.Definition[Spec, State] {
 	return def
 }
 
+// holdings lists what the stand holds, in a fixed order. Workflow code is
+// replayed from its history, and a map in Go is walked in a random order:
+// a pass that took several holdings down issued their activities in the
+// order of that one run's map, which no replay could produce again. On
+// the next replay from the start — a worker restart is enough — the
+// record failed every workflow task for good, and with it every teardown
+// that waited on the record. Every walk of the holdings that issues
+// commands goes through here.
+func holdings(st *State) []string {
+	return slices.Sorted(maps.Keys(st.Holdings))
+}
+
 // leaseVersion gates the lease checks in the reconcile tick.
 const leaseVersion = "stand-lease"
 
@@ -500,7 +512,8 @@ func expireTick(ctx workflow.Context, ec *entdefine.Ctx[Spec, State]) error {
 		st.Lease = nil
 		st.LastActive = now
 	}
-	for held, h := range st.Holdings {
+	for _, held := range holdings(st) {
+		h := st.Holdings[held]
 		if h.KeepUntil == nil || h.KeepUntil.After(now) {
 			continue
 		}
