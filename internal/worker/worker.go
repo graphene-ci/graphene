@@ -2017,6 +2017,14 @@ func (s *Worker) awaitClosed(ctx context.Context, workflowId, runId string) erro
 		since += tick
 		waiting += tick
 		looked += tick
+		// A history that does not replay never will: no worker can serve
+		// it, and no grace is waited for. The look is one read of the
+		// history, at the first turn of the wait.
+		if waiting == tick {
+			if tasks, err := readTasks(ctx, s.deps.Client, workflowId, runId); err == nil && tasks.unplayable {
+				return s.bury(ctx, workflowId, runId, "its history does not replay under the current code")
+			}
+		}
 		if queue != "" && queue != wire.ServerQueue && since >= grace/10 {
 			since = 0
 			served, err := s.deps.Client.DescribeTaskQueue(ctx, queue, enums.TASK_QUEUE_TYPE_WORKFLOW)

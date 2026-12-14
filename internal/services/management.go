@@ -1281,6 +1281,17 @@ func (m *Management) describe(ctx context.Context, b *nsbundle.Bundle, workflowI
 	}
 	raw, err := entclient.DescribeRaw(ctx, b.Client, workflowId)
 	if err != nil {
+		// A record that cannot be asked is gone when its workflow is
+		// over — one that was buried is, as one that completed is: its
+		// state cannot be read and nothing more will happen to it. Only a
+		// record still running says why it could not answer.
+		var gone *serviceerror.NotFound
+		if errors.As(err, &gone) {
+			return nil, err
+		}
+		if over, cerr := workflowOver(ctx, b.Client, workflowId); cerr == nil && over {
+			return nil, status.Errorf(codes.NotFound, "no record %s", workflowId)
+		}
 		return nil, err
 	}
 	var out describeOut
@@ -1306,6 +1317,15 @@ func (m *Management) describe(ctx context.Context, b *nsbundle.Bundle, workflowI
 		MarkedForDeletion: out.MarkedForDeletion,
 		Protected:         protectedRef(workflowId),
 	}, nil
+}
+
+// workflowOver reports whether the workflow is no longer running.
+func workflowOver(ctx context.Context, c client.Client, workflowId string) (bool, error) {
+	d, err := c.DescribeWorkflowExecution(ctx, workflowId, "")
+	if err != nil {
+		return false, err
+	}
+	return d.GetWorkflowExecutionInfo().GetStatus() != enums.WORKFLOW_EXECUTION_STATUS_RUNNING, nil
 }
 
 // labelQueryTerms renders a label selector as visibility terms over the

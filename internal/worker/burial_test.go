@@ -673,3 +673,32 @@ func TestARunWithoutAnImageIsWarnedAboutOnlyForRecordsItLeft(t *testing.T) {
 		})
 	}
 }
+
+// unplayableTask is a workflow task that failed for a cause no retry
+// mends: the history does not replay under the code that runs it.
+func unplayableTask(at time.Time) *historypb.HistoryEvent {
+	return &historypb.HistoryEvent{EventTime: timestamppb.New(at), EventType: enums.EVENT_TYPE_WORKFLOW_TASK_FAILED,
+		Attributes: &historypb.HistoryEvent_WorkflowTaskFailedEventAttributes{WorkflowTaskFailedEventAttributes: &historypb.WorkflowTaskFailedEventAttributes{
+			Cause: enums.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR}}}
+}
+
+// A history that does not replay never will, and the wait for the record
+// knows it at its first turn: buried at once, with no grace waited. On
+// production one such stand held 521 artifact records and its delete
+// would have kept the operator waiting fifteen minutes for every try.
+func TestAHistoryThatDoesNotReplayIsBuriedAtOnce(t *testing.T) {
+	t.Parallel()
+	c, w := served(t)
+	w.burialGrace = time.Hour // never waited: only the first turn's look buries
+	c.open = map[string]string{"stand/s": wire.ServerQueue}
+	c.stubborn = map[string]bool{"stand/s": true}
+	c.history = map[string][]*historypb.HistoryEvent{"stand/s": {
+		startEvent(t, map[string]any{}),
+		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, time.Now().Add(-time.Hour)),
+		unplayableTask(time.Now()),
+	}}
+	began := time.Now()
+	require.NoError(t, w.DeleteOne(context.Background(), "stand/s"))
+	require.Less(t, time.Since(began), 10*time.Second, "no grace was waited")
+	require.Equal(t, []string{"stand/s buried: its history does not replay under the current code"}, c.terminated)
+}

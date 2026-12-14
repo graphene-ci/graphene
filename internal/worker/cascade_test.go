@@ -49,6 +49,12 @@ func (c *treeClient) closed(id string, now time.Time) bool {
 	return ok && now.Sub(at) >= c.finalize
 }
 
+// No workflow task of these records failed: the history is empty for the
+// look a delete takes at the first turn of its wait.
+func (c *treeClient) GetWorkflowHistory(context.Context, string, string, bool, enums.HistoryEventFilterType) client.HistoryEventIterator {
+	return &historyIterator{}
+}
+
 func (c *treeClient) ListWorkflow(_ context.Context, req *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
 	owner := ownerQuery.FindStringSubmatch(req.GetQuery())[1]
 	c.mu.Lock()

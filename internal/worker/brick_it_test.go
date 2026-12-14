@@ -117,10 +117,9 @@ func historyLength(ctx context.Context, cl client.Client, workflowId string) int
 // Against a real dev server, opt-in (GRAPHENE_TEMPORAL_IT=1, TEMPORAL_CLI):
 // a record whose history cannot be replayed fails every workflow task on
 // a queue that is served like any other — the server's own. Its delete
-// is carried out anyway: the record is buried a grace later, with the
-// reason on it, instead of holding the delete forever. That is how a
-// stand on production sat for three months with 521 artifact records
-// behind it.
+// is carried out anyway: the record is buried at once, with the reason on
+// it, instead of holding the delete forever. That is how a stand on
+// production sat for three months with 521 artifact records behind it.
 func TestABrickedRecordIsBuriedOnARealServer(t *testing.T) {
 	if ok, err := strconv.ParseBool(os.Getenv("GRAPHENE_TEMPORAL_IT")); err != nil || !ok {
 		t.Skip("set GRAPHENE_TEMPORAL_IT=1 and TEMPORAL_CLI to run against a dev server")
@@ -139,11 +138,14 @@ func TestABrickedRecordIsBuriedOnARealServer(t *testing.T) {
 	cl := srv.Client()
 	brickedRecord(t, ctx, cl, "stand/brick", wire.ServerQueue)
 
-	const grace = 3 * time.Second
+	// The grace is an hour: the burial does not wait for it.
+	const grace = time.Hour
 	w := &Worker{deps: Deps{Client: cl, Log: xlog.New(xlog.NopCore{})}, burialGrace: grace}
 	began := time.Now()
 	require.NoError(t, w.DeleteOne(ctx, "stand/brick"))
-	t.Logf("MEASURE a bricked record was buried %s after its delete, the grace being %s", time.Since(began).Round(time.Second), grace)
+	took := time.Since(began)
+	t.Logf("MEASURE a bricked record was buried %s after its delete, the grace being %s", took.Round(time.Millisecond), grace)
+	require.Less(t, took, 10*time.Second)
 	d, err := cl.DescribeWorkflowExecution(ctx, "stand/brick", "")
 	require.NoError(t, err)
 	require.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_TERMINATED, d.GetWorkflowExecutionInfo().GetStatus())
@@ -156,7 +158,7 @@ func TestABrickedRecordIsBuriedOnARealServer(t *testing.T) {
 			reason = ev.GetWorkflowExecutionTerminatedEventAttributes().GetReason()
 		}
 	}
-	require.Equal(t, "buried: its workflow task kept failing after the delete", reason)
+	require.Equal(t, "buried: its history does not replay under the current code", reason)
 }
 
 // The delete through the door asks a stand first whether it is leased,
