@@ -731,9 +731,10 @@ func TestFullContour(t *testing.T) {
 	}
 }
 
-// stopBound is what a stop may cost: a drain of the work in flight, not
-// a wait for the clients to let go.
-const stopBound = 5 * time.Second
+// stopBound is what a stop may cost at most: the drain's grace for work
+// in flight and the final export of telemetry, never a wait for the
+// clients to let go. With nothing in flight it is milliseconds.
+const stopBound = 10 * time.Second
 
 func build(t *testing.T, dir, name, workdir, pkg string) string {
 	t.Helper()

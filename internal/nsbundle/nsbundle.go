@@ -68,6 +68,9 @@ type Deps struct {
 	// start logic (validation, labels, the managed contour).
 	MakeRunStarter func(*Bundle) worker.RunStarter
 	Log            *xlog.Logger
+	// Track runs a bundle's worker under the server's shutdown, so that
+	// a stop drains what the worker has in flight; nil runs it detached.
+	Track func(func(context.Context))
 }
 
 // Bundle is one namespace's runtime.
@@ -249,11 +252,19 @@ func (m *Manager) build(namespace string) (*Bundle, error) {
 		}
 		return runner.Ensure(ctx, runId, image, token)
 	})
-	go func() {
+	run := func(ctx context.Context) {
 		if err := w.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Error("namespace worker died", xlog.Err(err))
 		}
-	}()
+	}
+	// The worker runs under the bundle's own context, under whichever
+	// runs it: the tracker hands its own context, which ends with the
+	// server and not with the namespace.
+	if m.deps.Track != nil {
+		m.deps.Track(func(context.Context) { run(ctx) })
+	} else {
+		go run(ctx)
+	}
 	// The namespace's dictionary: every kind the server serves gets its
 	// record. Async — the worker must be polling before the entries'
 	// workflows can run.

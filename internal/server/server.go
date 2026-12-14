@@ -68,11 +68,27 @@ import (
 // finalExport bounds the telemetry shipped on the way out.
 const finalExport = 2 * time.Second
 
+// drainGrace bounds the drain of a stop: how long what is in flight on
+// the server's workers may take to finish and report, with the door still
+// up for what is connected — the worker's own stop grace, and a second
+// for what is left to clean up after it. Everything not connected — the
+// console, a reconnecting agent — waits out the drain, so it is seconds;
+// what does not finish in them is cut and retried after the restart, as
+// everything was when the door closed at once.
+const drainGrace = worker.StopGrace + time.Second
+
 // Run assembles the server from config and serves until ctx ends.
 func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	stop := xshutdown.New(ctx,
-		xshutdown.WithTimeout(20*time.Second),
+		xshutdown.WithTimeout(drainGrace),
 		xshutdown.WithErrorHandler(func(err error) { log.Error("shutdown", xlog.Err(err)) }),
+	)
+	// serve tracks the door's own goroutines. They end when the door is
+	// closed, and a stop closes the door last — after everything else is
+	// drained — so they are waited for apart from the rest.
+	serve := xshutdown.New(ctx,
+		xshutdown.WithTimeout(10*time.Second),
+		xshutdown.WithErrorHandler(func(err error) { log.Error("door shutdown", xlog.Err(err)) }),
 	)
 
 	// The server's own telemetry comes FIRST: whatever takes the tracer
@@ -239,6 +255,7 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	// One runtime bundle per namespace: client, server worker, managed
 	// reaper, stand sweeper — started lazily, bounded by the manager ctx.
 	bundles := nsbundle.New(stop.Context(), nsbundle.Deps{
+		Track:            stop.Go,
 		TemporalHostPort: cfg.TemporalHostPort,
 		TemporalLogger:   logging.Temporal(log),
 		Registry:         registry,
@@ -502,21 +519,8 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 			fatal <- err
 		}
 	}
-	stop.Go(func(context.Context) {
-		if err := grpcServer.Serve(grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			report(fmt.Errorf("grpc door: %w", err))
-		}
-	})
-	stop.Go(func(context.Context) {
-		if err := httpServer.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			report(fmt.Errorf("http door: %w", err))
-		}
-	})
-	stop.Go(func(context.Context) {
-		if err := mux.Serve(); err != nil {
-			report(fmt.Errorf("door: %w", err))
-		}
-	})
+	d := &door{root: rootListener, grpc: grpcListener, http: httpListener, mux: mux, grpcServer: grpcServer, httpServer: httpServer}
+	d.serve(serve, report)
 	stop.Go(health.Run)
 
 	var cause error
@@ -526,9 +530,26 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	case err := <-fatal:
 		cause = err
 	}
-	// What the server has not shipped yet goes out first: its door is
-	// the only road out. The export is bounded — a stop waits for no
-	// collector — and after it the door is worth nothing to telemetry.
+	// The stop is in four steps, each after the one before.
+	//
+	// 1. Stop accepting. The listeners close: nothing new connects, and
+	//    the readiness probe fails from here on, so the Service stops
+	//    routing to this pod. What is connected stays connected.
+	began := time.Now()
+	closing.Store(true)
+	d.stopAccepting()
+	// 2. Drain. The workers take no new task; what is in flight finishes
+	//    and reports — over the Temporal client, and over the door,
+	//    which still serves what is connected: an agent's session, an
+	//    executor's heartbeat. The drain is bounded by drainGrace. With
+	//    the door closed first, as it was, nothing in flight could finish
+	//    at all, and nothing waited for it either.
+	drainErr := stop.Stop()
+	log.Info("drained", xlog.Duration("in", time.Since(began)))
+	// 3. Telemetry: what has not been shipped yet goes out, the lines of
+	//    the drain among them, while the door still holds the exporter's
+	//    own connection. The export is bounded — a stop waits for no
+	//    collector.
 	if shutdownObs != nil {
 		flushCtx, cancel := context.WithTimeout(context.Background(), finalExport)
 		if err := shutdownObs(flushCtx); err != nil {
@@ -536,25 +557,63 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 		}
 		cancel()
 	}
-	// The door must close BEFORE Stop drains: the Serve goroutines are
-	// tracked and only return when their server stops. It closes hard —
-	// every stream and long poll is cut, none waits for its client: a
-	// session cannot be handed to the process that follows, and a
-	// graceful HTTP shutdown would sit out its whole budget on the
-	// executors' long polls, which never turn idle. The server is one
-	// pod by design, so for as long as it stops nothing reaches
-	// anything: the stop is the price of every restart.
-	began := time.Now()
-	closing.Store(true)
-	_ = httpServer.Close()
-	grpcServer.Stop()
-	_ = rootListener.Close()
-	door := time.Since(began)
-	if err := stop.Stop(); err != nil {
-		return errors.Join(cause, err)
+	// 4. The door closes hard: every stream and long poll still open is
+	//    cut, none waits for its client. A session cannot be handed to
+	//    the process that follows, and a graceful HTTP shutdown would
+	//    sit out its whole budget on the executors' long polls, which
+	//    never turn idle. The server is one pod by design, so from here
+	//    nothing reaches anything until the next pod serves.
+	closingBegan := time.Now()
+	d.close()
+	if err := serve.Stop(); err != nil {
+		return errors.Join(cause, drainErr, err)
 	}
-	log.Info("stopped", xlog.Duration("door_closed_in", door), xlog.Duration("drained_in", time.Since(began)-door))
-	return cause
+	log.Info("stopped", xlog.Duration("door_closed_in", time.Since(closingBegan)))
+	return errors.Join(cause, drainErr)
+}
+
+// door is the listening half of the server: one listener, split by
+// content into the gRPC side and the plain-HTTP one. It stops in two
+// moves, and a stop is the two in that order: stopAccepting for a drain,
+// close when the drain is over.
+type door struct {
+	root, grpc, http net.Listener
+	mux              cmux.CMux
+	grpcServer       *grpc.Server
+	httpServer       *http.Server
+}
+
+// serve runs the door's three accept loops in the given group.
+func (d *door) serve(group *xshutdown.Manager, report func(error)) {
+	group.Go(func(context.Context) {
+		if err := d.grpcServer.Serve(d.grpc); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			report(fmt.Errorf("grpc door: %w", err))
+		}
+	})
+	group.Go(func(context.Context) {
+		if err := d.httpServer.Serve(d.http); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			report(fmt.Errorf("http door: %w", err))
+		}
+	})
+	group.Go(func(context.Context) {
+		if err := d.mux.Serve(); err != nil {
+			report(fmt.Errorf("door: %w", err))
+		}
+	})
+}
+
+// stopAccepting closes the listeners: nothing new connects, and what is
+// connected goes on being served.
+func (d *door) stopAccepting() {
+	_ = d.root.Close()
+	_ = d.grpc.Close()
+	_ = d.http.Close()
+}
+
+// close cuts everything still connected.
+func (d *door) close() {
+	_ = d.httpServer.Close()
+	d.grpcServer.Stop()
 }
 
 // buildBlobStore picks the configured byte store.

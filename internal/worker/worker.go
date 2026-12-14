@@ -177,6 +177,20 @@ func (s *Worker) SetNamespaceOps(ensure func(ctx context.Context, name string, r
 // the bundle once the managed runner exists.
 func (s *Worker) SetRunStarter(fn RunStarter) { s.startRun = fn }
 
+// StopGrace is how long the server's worker, told to stop, waits for what
+// it has in flight — a command halfway to a machine, a cascade — before
+// it gives up on it. A Temporal worker stops at once by default: it
+// stops polling and returns while its activities are still running,
+// which on a server means they are abandoned the moment the process
+// exits. The server gives the drain a second more than this and then
+// closes the door (server.drainGrace).
+const StopGrace = 4 * time.Second
+
+// sdkWorkerOptions is how the server's Temporal worker is made.
+func sdkWorkerOptions(interceptors []interceptor.WorkerInterceptor) worker.Options {
+	return worker.Options{Interceptors: interceptors, WorkerStopTimeout: StopGrace}
+}
+
 // New builds and registers everything; Run starts polling.
 func New(deps Deps) (*Worker, error) {
 	// Every activity of every system record is observable through the
@@ -190,9 +204,7 @@ func New(deps Deps) (*Worker, error) {
 	}
 	// obs sits INSIDE tracing so the open span gets the subject.
 	workerInterceptors = append(workerInterceptors, &obs.Interceptor{Contour: "server"})
-	w := worker.New(deps.Client, wire.ServerQueue, worker.Options{
-		Interceptors: workerInterceptors,
-	})
+	w := worker.New(deps.Client, wire.ServerQueue, sdkWorkerOptions(workerInterceptors))
 	standTick := deps.StandTick
 	if standTick == 0 {
 		standTick = 30 * time.Second
