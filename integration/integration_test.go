@@ -237,6 +237,36 @@ func TestFullContour(t *testing.T) {
 	// artifact uploaded and attached, stand transfer done, cleanup ran.
 	awaitStatus(ctx, t, doorAddr, "completed")
 
+	// Labels: the agent record is selectable by its user label through
+	// the visibility pushdown, and carries the system marker of the run
+	// that created it. Asked at once: the run's end hands the agent to
+	// the stand for three seconds only.
+	// Labels: the agent record is selectable by its user label through
+	// the visibility pushdown, and carries the system marker of the run
+	// that created it.
+	listBody, _ := json.Marshal(map[string]any{
+		"selector": map[string]any{"kind": "agent", "labels": map[string]string{"role": "e2e"}},
+	})
+	listResp := doJSON(ctx, t, http.MethodPost,
+		"http://"+doorAddr+"/graphene.management.v1.ResourcesAPI/List", adminToken, listBody)
+	var listOut struct {
+		Resources []struct {
+			Ref    string            `json:"ref"`
+			Labels map[string]string `json:"labels"`
+		} `json:"resources"`
+	}
+	if err := json.NewDecoder(listResp.Body).Decode(&listOut); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	_ = listResp.Body.Close()
+	if len(listOut.Resources) != 1 || listOut.Resources[0].Ref != "agent/"+agentId {
+		t.Fatalf("label selection: want [agent/%s], got %+v", agentId, listOut.Resources)
+	}
+	if got := listOut.Resources[0].Labels[wire.LabelRun]; got != runId {
+		t.Fatalf("system label %s: want %q, got %q (labels %v)",
+			wire.LabelRun, runId, got, listOut.Resources[0].Labels)
+	}
+
 	// One run is one trace: the server's own client started the run — the
 	// start span is its root — and the run worker continued that trace.
 	traces.awaitTrace(t, "e2e")
@@ -403,32 +433,6 @@ func TestFullContour(t *testing.T) {
 		t.Fatalf("a run that never was: %s, want 404", resp.Status)
 	} else {
 		_ = resp.Body.Close()
-	}
-
-	// Labels: the agent record is selectable by its user label through
-	// the visibility pushdown, and carries the system marker of the run
-	// that created it.
-	listBody, _ := json.Marshal(map[string]any{
-		"selector": map[string]any{"kind": "agent", "labels": map[string]string{"role": "e2e"}},
-	})
-	listResp := doJSON(ctx, t, http.MethodPost,
-		"http://"+doorAddr+"/graphene.management.v1.ResourcesAPI/List", adminToken, listBody)
-	var listOut struct {
-		Resources []struct {
-			Ref    string            `json:"ref"`
-			Labels map[string]string `json:"labels"`
-		} `json:"resources"`
-	}
-	if err := json.NewDecoder(listResp.Body).Decode(&listOut); err != nil {
-		t.Fatalf("decode list: %v", err)
-	}
-	_ = listResp.Body.Close()
-	if len(listOut.Resources) != 1 || listOut.Resources[0].Ref != "agent/"+agentId {
-		t.Fatalf("label selection: want [agent/%s], got %+v", agentId, listOut.Resources)
-	}
-	if got := listOut.Resources[0].Labels[wire.LabelRun]; got != runId {
-		t.Fatalf("system label %s: want %q, got %q (labels %v)",
-			wire.LabelRun, runId, got, listOut.Resources[0].Labels)
 	}
 
 	// Observe: dimension 2 — the run's translated history through the
