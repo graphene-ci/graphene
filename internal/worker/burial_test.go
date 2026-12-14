@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -21,8 +22,10 @@ import (
 	"go.temporal.io/sdk/converter"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/graphene-ci/graphene/internal/agents"
 	"github.com/graphene-ci/graphene/internal/infrastructure/blob"
 	"github.com/graphene-ci/graphene/internal/ops"
+	"github.com/graphene-ci/pipeline/pkg/id"
 	"github.com/graphene-ci/pipeline/pkg/ref"
 	"github.com/graphene-ci/pipeline/pkg/wire"
 )
@@ -49,6 +52,8 @@ type burialClient struct {
 	// closesAfter overrides how many describes a signalled record
 	// survives: a teardown that takes long.
 	closesAfter map[string]int
+	// records is what a count of records on a queue answers.
+	records int64
 	// pollers of a queue by name; a queue missing here is polled live.
 	pollers map[string][]*taskqueue.PollerInfo
 
@@ -160,6 +165,10 @@ func (c *burialClient) DescribeWorkflowExecution(_ context.Context, workflowID, 
 		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: c.runOf(workflowID)}, TaskQueue: queue,
 		Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
 	}}, nil
+}
+
+func (c *burialClient) CountWorkflow(context.Context, *workflowservice.CountWorkflowExecutionsRequest) (*workflowservice.CountWorkflowExecutionsResponse, error) {
+	return &workflowservice.CountWorkflowExecutionsResponse{Count: c.records}, nil
 }
 
 func (c *burialClient) GetWorkflowHistory(_ context.Context, workflowID, _ string, _ bool, _ enums.HistoryEventFilterType) client.HistoryEventIterator {
@@ -632,4 +641,35 @@ func TestABuriedArtifactTakesItsBytes(t *testing.T) {
 	exists, err := store.Exists(ctx, "ns", "blobs/report")
 	require.NoError(t, err)
 	require.False(t, exists, "the bytes of a buried artifact stay for nothing")
+}
+
+// A run sits on its own queue. A run without an image of its own — an
+// unmanaged one, or one that never started its worker — is nobody's
+// leftover, and the pass that brings workers back said so every tick
+// ("orphaned records with no recoverable image") for a dead run on
+// production. Records on its queue are what it is about.
+func TestARunWithoutAnImageIsWarnedAboutOnlyForRecordsItLeft(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		records int64
+		warned  bool
+	}{
+		{name: "the run alone on its queue: nothing left behind"},
+		{name: "records on the queue and no image to serve them with", records: 3, warned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &burialClient{open: map[string]string{"run/x": wire.RunQueue("x")}, records: tc.records}
+			var lines bytes.Buffer
+			w := &Worker{deps: Deps{
+				Client:   c,
+				Log:      xlog.NewConsole(xlog.WithSink(&lines)),
+				Registry: agents.New(time.Second, xlog.New(xlog.NopCore{})),
+			}}
+			w.SetHostEnsurer(func(context.Context, id.RunId, string) (bool, error) { return false, nil })
+			w.resurrectExecutors(context.Background())
+			require.Equal(t, tc.warned, strings.Contains(lines.String(), "orphaned records with no recoverable image"), "log: %s", lines.String())
+		})
+	}
 }

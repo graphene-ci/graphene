@@ -2368,8 +2368,14 @@ func (s *Worker) resurrectExecutors(ctx context.Context) {
 			runId := id.RunId(strings.TrimPrefix(queue, "run/"))
 			image := s.imageForRunQueue(ctx, queue, runId)
 			if image == "" {
-				s.deps.Log.Warn("orphaned records with no recoverable image",
-					xlog.String("queue", queue))
+				// A run is on its own queue too. Without an image of its
+				// own it is nobody's leftover — an unmanaged run's worker
+				// is its author's — and it is not worth a warning a tick;
+				// records on its queue are.
+				if s.queueHasRecords(ctx, queue) {
+					s.deps.Log.Warn("orphaned records with no recoverable image",
+						xlog.String("queue", queue))
+				}
 				continue
 			}
 			revived, err := s.ensureHost(ctx, runId, image)
@@ -2642,6 +2648,16 @@ func labelFromAttributes(fields map[string]*commonpb.Payload, key string) string
 		}
 	}
 	return ""
+}
+
+// queueHasRecords reports whether any record other than a run itself is
+// open on the queue. A run sits on its own queue; it is not a record
+// left behind, and the two must not be confused in what is warned about.
+func (s *Worker) queueHasRecords(ctx context.Context, queue string) bool {
+	resp, err := s.deps.Client.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{
+		Query: fmt.Sprintf("TaskQueue = '%s' AND ExecutionStatus = 'Running' AND EntityKind IS NOT NULL AND EntityKind != 'run'", queue),
+	})
+	return err == nil && resp.GetCount() > 0
 }
 
 // holdsRecords says whether an owner is one that holds records between
