@@ -81,6 +81,9 @@ type Deps struct {
 	ExternalTLS bool
 	// StandTick is how often stands check their holdings for expiry.
 	StandTick time.Duration
+	// BurialGrace is how long a record nobody serves is given before it
+	// is buried; zero is the default.
+	BurialGrace time.Duration
 	// RunToken is the legacy fallback when token minting is unavailable.
 	RunToken string
 	// MintRunToken issues the namespace/run identity used by machine executors.
@@ -132,8 +135,8 @@ type Worker struct {
 	// — the vocabulary a generic Apply and a UI both read.
 	kinds map[string]*kindEntry
 
-	// burialGrace shortens the grace an unserved record is given in a
-	// test; zero is the production value.
+	// burialGrace is how long an unserved record is given before it is
+	// buried; zero is the default (burialGrace).
 	burialGrace time.Duration
 	// runBurial shortens the grace an unserved run is given in a test;
 	// zero is the production value.
@@ -229,6 +232,7 @@ func New(deps Deps) (*Worker, error) {
 		kinds:        buildKinds(),
 		varCache:     newValueCache(3 * time.Second),
 		secretWriter: deps.SecretWriter,
+		burialGrace:  deps.BurialGrace,
 	}
 
 	if err := errors.Join(
@@ -599,14 +603,78 @@ func (s *Worker) LeasedStandOf(ctx context.Context, record string) (string, bool
 		cur = owner
 	}
 	stands := entclient.Bind(s.standDef, s.deps.Client, wire.ServerQueue)
-	desc, err := stands.Describe(ctx, entity.ResourceID(stand))
+	// The question is short: a stand answers in milliseconds, and one
+	// that cannot answer must not hold the delete for the client's
+	// whole patience.
+	qctx, cancel := context.WithTimeout(ctx, standQueryTimeout)
+	defer cancel()
+	desc, err := stands.Describe(qctx, entity.ResourceID(stand))
 	if notFound(err) {
 		return "", false, nil
+	}
+	// A stand that cannot answer cannot hold a lease either: a lease is
+	// commands, and none runs on it. What sits on it is then the
+	// delete's to take down — the stand's own delete above all, which
+	// buries it and lets the sweep take the rest. Only a history of
+	// failing tasks says so; a stand that merely did not answer in time
+	// still refuses the delete.
+	if err != nil && cannotRun(ctx, s.deps.Client, string(standflow.Kind)+"/"+stand) {
+		return stand, false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
 	return stand, desc.State.Lease != nil, nil
+}
+
+// standQueryTimeout bounds the question put to a stand.
+const standQueryTimeout = 5 * time.Second
+
+// stuckStreak is how many workflow tasks of any kind of failure in a row,
+// with none completed since, make a record one that cannot run. A live
+// record completes a task at every tick, and one failed task is an
+// ordinary event — a worker that went away mid-task.
+const stuckStreak = 3
+
+// taskLedger is what a record's history says of its workflow tasks.
+type taskLedger struct {
+	completed, failed time.Time // the last of each
+	streak            int       // failures and timeouts since the last completion
+	// unplayable says the last failure was of a kind no retry mends: the
+	// history does not replay under the code, and every retry fails the
+	// same way.
+	unplayable bool
+}
+
+// readTasks walks a record's history for its workflow tasks.
+func readTasks(ctx context.Context, c client.Client, workflowId, runId string) (taskLedger, error) {
+	it := c.GetWorkflowHistory(ctx, workflowId, runId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var l taskLedger
+	for it.HasNext() {
+		ev, err := it.Next()
+		if err != nil {
+			return l, err
+		}
+		kind := ev.GetEventType()
+		if kind == enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			l.completed, l.streak, l.unplayable = ev.GetEventTime().AsTime(), 0, false
+		} else if failed := kind == enums.EVENT_TYPE_WORKFLOW_TASK_FAILED || kind == enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT; failed {
+			cause := ev.GetWorkflowTaskFailedEventAttributes().GetCause()
+			l.failed, l.streak = ev.GetEventTime().AsTime(), l.streak+1
+			l.unplayable = cause == enums.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR ||
+				cause == enums.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW
+		}
+	}
+	return l, nil
+}
+
+// cannotRun reports whether the record cannot go on with its tasks: its
+// history failed to replay — no retry replays it differently — or its
+// tasks fail one after another. No command and no query reaches it
+// then. A history that cannot be read says nothing.
+func cannotRun(ctx context.Context, c client.Client, workflowId string) bool {
+	tasks, err := readTasks(ctx, c, workflowId, "")
+	return err == nil && (tasks.unplayable || tasks.streak >= stuckStreak)
 }
 
 // notFound reports a Temporal "no such workflow".
@@ -1984,23 +2052,8 @@ func (s *Worker) awaitClosed(ctx context.Context, workflowId, runId string) erro
 // good, and no worker can serve it out. A record that cannot be read is
 // not stuck: nothing is buried on doubt.
 func workflowTaskStuck(ctx context.Context, c client.Client, workflowId, runId string, since time.Time) bool {
-	it := c.GetWorkflowHistory(ctx, workflowId, runId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-	var completed, failed time.Time
-	for it.HasNext() {
-		ev, err := it.Next()
-		if err != nil {
-			return false
-		}
-		kind := ev.GetEventType()
-		isFailure := kind == enums.EVENT_TYPE_WORKFLOW_TASK_FAILED || kind == enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT
-		switch {
-		case kind == enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
-			completed = ev.GetEventTime().AsTime()
-		case isFailure:
-			failed = ev.GetEventTime().AsTime()
-		}
-	}
-	return failed.After(since) && !completed.After(since)
+	tasks, err := readTasks(ctx, c, workflowId, runId)
+	return err == nil && tasks.failed.After(since) && !tasks.completed.After(since)
 }
 
 // burialWait is the grace this worker gives an unserved record; a test

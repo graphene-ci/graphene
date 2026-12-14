@@ -279,6 +279,7 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 		UserDataFor: userDataBuilder(cfg, minter),
 		SweepEvery:  time.Duration(cfg.SweepSeconds) * time.Second,
 		ReapEvery:   time.Duration(cfg.ReapSeconds) * time.Second,
+		BurialGrace: time.Duration(cfg.BurialSeconds) * time.Second,
 		LogSink:     otlp.ForwardLogs,
 		MakeRunner:  makeRunner,
 		// Trigger firings start runs through the same door logic.

@@ -36,10 +36,13 @@ import (
 
 	"go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/graphene-ci/graphene/internal/config"
@@ -123,6 +126,7 @@ func TestFullContour(t *testing.T) {
 		AgentHeartbeatSeconds: 1,
 		SweepSeconds:          2,
 		ReapSeconds:           2,
+		BurialSeconds:         2,
 	}
 	applyDefaults(&cfg)
 	serverCtx, stopServer := context.WithCancel(ctx)
@@ -718,6 +722,63 @@ func TestFullContour(t *testing.T) {
 			!agentServes(agentData, deadStand)
 	})
 
+	// A stand that cannot run is deleted all the same, through the door.
+	// The door asks a stand first whether it is leased, and a stand whose
+	// history does not replay under the current code cannot answer. It
+	// holds no lease then, and its delete buries it. On production one
+	// such stand refused its own delete before any signal was sent.
+	const brickedStand, brickQueue = "stand/e2e-brick", "brick"
+	brickWorker := func(replaying bool) worker.Worker {
+		w := worker.New(srv.Client(), brickQueue, worker.Options{StickyScheduleToStartTimeout: 0})
+		if replaying {
+			w.RegisterWorkflowWithOptions(brickyReplayed, workflow.RegisterOptions{Name: "bricky"})
+			return w
+		}
+		w.RegisterWorkflowWithOptions(brickyWritten, workflow.RegisterOptions{Name: "bricky"})
+		w.RegisterActivityWithOptions(func(context.Context) error { return nil }, activity.RegisterOptions{Name: "bricky.step"})
+		return w
+	}
+	writer := brickWorker(false)
+	if err := writer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Client().ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: brickedStand, TaskQueue: brickQueue}, "bricky"); err != nil {
+		t.Fatal(err)
+	}
+	awaitTrue(ctx, t, "the stand to be bricked reached its wait", func() bool {
+		return historyEvents(ctx, srv.Client(), brickedStand) >= 20
+	})
+	writer.Stop()
+	reader := brickWorker(true)
+	if err := reader.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Stop()
+	awaitTrue(ctx, t, "the stand's history failed to replay", func() bool {
+		if historyFailedToReplay(ctx, srv.Client(), brickedStand) {
+			return true
+		}
+		_ = srv.Client().SignalWorkflow(ctx, brickedStand, "", "wake", nil)
+		time.Sleep(time.Second)
+		return false
+	})
+	if resp := doJSON(ctx, t, http.MethodPost,
+		"http://"+doorAddr+"/graphene.management.v1.ResourcesAPI/Delete", adminToken,
+		[]byte(`{"ref":"`+brickedStand+`"}`)); resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("delete the stand that cannot run: %s: %s", resp.Status, raw)
+	} else {
+		_ = resp.Body.Close()
+	}
+	d, err := srv.Client().DescribeWorkflowExecution(ctx, brickedStand, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.GetWorkflowExecutionInfo().GetStatus(); got != enums.WORKFLOW_EXECUTION_STATUS_TERMINATED {
+		t.Fatalf("the stand that cannot run is %s after its delete, want TERMINATED", got)
+	}
+
 	// The stop is the price of every restart: nothing the door held may
 	// hold the process — the server is one pod by design, and for as
 	// long as it stops no agent, executor or console reaches anything.
@@ -919,6 +980,57 @@ func agentServes(agentData, runId string) bool {
 		}
 	}
 	return false
+}
+
+// A record is bricked by new code on an old history, as a stand on
+// production was: the worker that wrote the history ran one workflow,
+// the worker that follows — a server after an upgrade — runs another
+// under the same name, and its first command is of another kind than
+// the history's. The SDK matches commands by kind: a timer where the
+// history has an activity does not replay.
+func brickyWritten(ctx workflow.Context) error {
+	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 2 * time.Second})
+	for range 3 {
+		if err := workflow.ExecuteActivity(actx, "bricky.step").Get(ctx, nil); err != nil {
+			return err
+		}
+	}
+	return workflow.Sleep(ctx, time.Hour)
+}
+
+func brickyReplayed(ctx workflow.Context) error {
+	return workflow.Sleep(ctx, time.Hour)
+}
+
+func historyEvents(ctx context.Context, cl client.Client, workflowId string) int64 {
+	d, err := cl.DescribeWorkflowExecution(ctx, workflowId, "")
+	if err != nil {
+		return 0
+	}
+	return d.GetWorkflowExecutionInfo().GetHistoryLength()
+}
+
+// historyFailedToReplay reports a workflow task of the record that
+// failed for a cause no retry mends, with none completed after it.
+func historyFailedToReplay(ctx context.Context, cl client.Client, workflowId string) bool {
+	it := cl.GetWorkflowHistory(ctx, workflowId, "", false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var failed, completed bool
+	for it.HasNext() {
+		ev, err := it.Next()
+		if err != nil {
+			return false
+		}
+		kind := ev.GetEventType()
+		if kind == enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			failed, completed = false, true
+		}
+		if failedTask := kind == enums.EVENT_TYPE_WORKFLOW_TASK_FAILED; failedTask {
+			cause := ev.GetWorkflowTaskFailedEventAttributes().GetCause()
+			completed = false
+			failed = cause == enums.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
+		}
+	}
+	return failed && !completed
 }
 
 // runHasStatus reads a run's status through the door.

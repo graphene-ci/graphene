@@ -180,6 +180,7 @@ type File struct {
 		AgentHeartbeatSeconds int `mapstructure:"agent_heartbeat_seconds" default:"15"`
 		SweepSeconds          int `mapstructure:"sweep_seconds" default:"30"`
 		ReapSeconds           int `mapstructure:"reap_seconds" default:"10"`
+		BurialSeconds         int `mapstructure:"burial_seconds" default:"300"`
 	} `mapstructure:"intervals"`
 }
 
@@ -242,6 +243,7 @@ type Config struct {
 	AgentHeartbeatSeconds int
 	SweepSeconds          int
 	ReapSeconds           int
+	BurialSeconds         int
 }
 
 // S3 is the blob store's S3 wiring.
@@ -318,6 +320,7 @@ func Resolve(f File) (Config, error) {
 		AgentHeartbeatSeconds:    f.Intervals.AgentHeartbeatSeconds,
 		SweepSeconds:             f.Intervals.SweepSeconds,
 		ReapSeconds:              f.Intervals.ReapSeconds,
+		BurialSeconds:            f.Intervals.BurialSeconds,
 		Secrets:                  map[string]string{},
 		SecretsStore:             f.Secrets.Store,
 		SecretsKey:               f.Secrets.Key,

@@ -10,6 +10,7 @@ import (
 	entity "github.com/graphene-ci/temporal-entity/pkg/entity"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -17,6 +18,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/testsuite"
 	temporalworker "go.temporal.io/sdk/worker"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/graphene-ci/graphene/internal/standflow"
 	agentflow "github.com/graphene-ci/pipeline/pkg/flow/agent"
@@ -166,6 +168,11 @@ type leaseClient struct {
 	owners map[string]string
 	stands map[string]*standflow.Lease
 	broken bool
+	// bricked stands cannot answer a query: their workflow task is in a
+	// failed state. streaks is how many tasks each stand failed in a row
+	// — what the history would say.
+	bricked map[string]bool
+	streaks map[string]int
 }
 
 func (c *leaseClient) DescribeWorkflowExecution(_ context.Context, id, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
@@ -189,11 +196,29 @@ func (c *leaseClient) DescribeWorkflowExecution(_ context.Context, id, _ string)
 }
 
 func (c *leaseClient) QueryWorkflow(_ context.Context, id, _, _ string, _ ...any) (converter.EncodedValue, error) {
+	if c.bricked[id] {
+		return nil, serviceerror.NewFailedPrecondition("Unable to query workflow due to Workflow Task in failed state.")
+	}
+
 	lease, ok := c.stands[id]
 	if !ok {
 		return nil, serviceerror.NewNotFound("no " + id)
 	}
 	return describeValue{out: entity.DescribeOut[standflow.Spec, standflow.State]{Phase: entity.PhaseReady, State: standflow.State{Lease: lease}}}, nil
+}
+
+// failingTasks is a history of so many failed workflow tasks in a row.
+func failingTasks(n int) client.HistoryEventIterator {
+	events := make([]*historypb.HistoryEvent, 0, n+1)
+	events = append(events, &historypb.HistoryEvent{EventType: enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, EventTime: timestamppb.Now()})
+	for range n {
+		events = append(events, &historypb.HistoryEvent{EventType: enums.EVENT_TYPE_WORKFLOW_TASK_FAILED, EventTime: timestamppb.Now()})
+	}
+	return &historyIterator{events: events}
+}
+
+func (c *leaseClient) GetWorkflowHistory(_ context.Context, workflowID, _ string, _ bool, _ enums.HistoryEventFilterType) client.HistoryEventIterator {
+	return failingTasks(c.streaks[workflowID])
 }
 
 func TestRunState(t *testing.T) {
@@ -212,17 +237,23 @@ func TestRunState(t *testing.T) {
 }
 
 // A record is on a leased stand when its ownership chain ends at one; a
-// lookup that fails refuses the delete instead of letting it through.
+// lookup that fails refuses the delete instead of letting it through. A
+// stand that cannot answer is the exception: it runs no command, so it
+// holds no lease, and its delete goes on to bury it — the stand on
+// production that failed every task for six weeks was refused by this
+// very check, and nothing could delete it.
 func TestLeasedStandOf(t *testing.T) {
 	t.Parallel()
 	owners := map[string]string{
-		"yc.vm/db-1":    "stand/lab",
-		"docker/pg":     "agent/db-1",
-		"agent/db-1":    "yc.vm/db-1",
-		"yc.vm/free-1":  "stand/idle",
-		"artifact/mine": "run/r1",
-		"loop/a":        "loop/b",
-		"loop/b":        "loop/a",
+		"yc.vm/db-1":     "stand/lab",
+		"docker/pg":      "agent/db-1",
+		"agent/db-1":     "yc.vm/db-1",
+		"yc.vm/free-1":   "stand/idle",
+		"artifact/mine":  "run/r1",
+		"yc.vm/stuck-1":  "stand/bricked",
+		"artifact/stuck": "yc.vm/stuck-1",
+		"loop/a":         "loop/b",
+		"loop/b":         "loop/a",
 	}
 	stands := map[string]*standflow.Lease{
 		"stand/lab":  {Run: "r1"},
@@ -242,11 +273,16 @@ func TestLeasedStandOf(t *testing.T) {
 		{record: "nothing/here"},
 		{record: "docker/pg", broken: true, fails: true},
 		{record: "loop/a", fails: true},
+		{record: "stand/bricked", stand: "bricked"},
+		{record: "artifact/stuck", stand: "bricked"},
+		{record: "stand/hesitant", fails: true},
 	}
 	for _, c := range cases {
 		t.Run(c.record, func(t *testing.T) {
 			t.Parallel()
-			w := &Worker{deps: Deps{Client: &leaseClient{owners: owners, stands: stands, broken: c.broken}}, standDef: standflow.New(0)}
+			w := &Worker{deps: Deps{Client: &leaseClient{owners: owners, stands: stands, broken: c.broken,
+				bricked: map[string]bool{"stand/bricked": true, "stand/hesitant": true},
+				streaks: map[string]int{"stand/bricked": stuckStreak, "stand/hesitant": 1}}}, standDef: standflow.New(0)}
 			stand, leased, err := w.LeasedStandOf(context.Background(), c.record)
 			if (err != nil) != c.fails {
 				t.Fatalf("err = %v", err)

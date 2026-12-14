@@ -57,6 +57,7 @@ type Deps struct {
 	UserDataFor func(namespace string, agentId id.AgentId) (string, error)
 	SweepEvery  time.Duration
 	ReapEvery   time.Duration
+	BurialGrace time.Duration
 	// LogSink receives tailed run-container output (the server's OTLP
 	// collector); nil disables orchestrator log tailing.
 	LogSink managed.LogSink
@@ -207,6 +208,7 @@ func (m *Manager) build(namespace string) (*Bundle, error) {
 		External:     m.deps.External,
 		ExternalTLS:  m.deps.ExternalTLS,
 		StandTick:    m.deps.SweepEvery,
+		BurialGrace:  m.deps.BurialGrace,
 		RunToken:     m.deps.RunTokenFor(namespace),
 		MintRunToken: m.deps.MintRunToken,
 		Materializer: m.deps.Materializer,

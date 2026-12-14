@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,30 +18,100 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 
+	"github.com/graphene-ci/graphene/internal/standflow"
 	"github.com/graphene-ci/pipeline/pkg/wire"
+	"github.com/graphene-ci/temporal-entity/pkg/entclient"
+	"github.com/graphene-ci/temporal-entity/pkg/entity"
 )
 
-// bricky is a workflow no history of which replays. At every step it
-// runs one of two activities by the wall clock's last digit — the way a
-// stand that walks its holdings in map order issues one activity where
-// the history has another. The type of the next activity is what no
-// replay reproduces.
-func bricky(ctx workflow.Context) error {
-	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{ScheduleToCloseTimeout: time.Minute})
-	for {
-		name := "bricky.heads"
-		if time.Now().UnixNano()%2 == 0 {
-			name = "bricky.tails"
-		}
-		if err := workflow.ExecuteActivity(actx, name).Get(ctx, nil); err != nil {
+// A record is bricked by new code on an old history, as the stand on
+// production was: the worker that wrote the history ran one workflow,
+// the worker that follows — a server after an upgrade — runs another
+// under the same name. The first command of the new code is of another
+// kind than the history's first, so the first replay fails, and every
+// retry after it fails the same way. (The SDK matches commands by kind:
+// two activities of different names replay, a timer where the history
+// has an activity does not.)
+const brickyName = "bricky"
+
+// brickyWritten is the workflow as the code that wrote the history ran
+// it: three steps, then an hour of waiting.
+func brickyWritten(ctx workflow.Context) error {
+	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 2 * time.Second})
+	for range 3 {
+		if err := workflow.ExecuteActivity(actx, "bricky.step").Get(ctx, nil); err != nil {
 			return err
 		}
 	}
+	return workflow.Sleep(ctx, time.Hour)
 }
 
-func brickyActivities(w worker.Worker) {
-	w.RegisterActivityWithOptions(func(context.Context) error { return nil }, activity.RegisterOptions{Name: "bricky.heads"})
-	w.RegisterActivityWithOptions(func(context.Context) error { return nil }, activity.RegisterOptions{Name: "bricky.tails"})
+// brickyReplayed is the same workflow as the code that follows runs it.
+func brickyReplayed(ctx workflow.Context) error {
+	return workflow.Sleep(ctx, time.Hour)
+}
+
+func registerWritten(w worker.Worker) {
+	w.RegisterWorkflowWithOptions(brickyWritten, workflow.RegisterOptions{Name: brickyName})
+	w.RegisterActivityWithOptions(func(context.Context) error { return nil }, activity.RegisterOptions{Name: "bricky.step"})
+}
+
+func registerReplayed(w worker.Worker) {
+	w.RegisterWorkflowWithOptions(brickyReplayed, workflow.RegisterOptions{Name: brickyName})
+}
+
+// brickedRecord makes a record no worker can serve: a workflow whose
+// history the code that follows cannot replay, on its own queue. It
+// returns once the history has failed to replay, with only the worker
+// that cannot replay it left.
+//
+// The writer runs the workflow into its hour of waiting, so that it has
+// no task left to take, and is stopped; a worker told to stop still
+// finishes the polls it has out, so the first signals may be served by
+// it. Every signal after that is a task for the worker that follows,
+// which replays the history and fails.
+func brickedRecord(t *testing.T, ctx context.Context, cl client.Client, workflowId, queue string) {
+	t.Helper()
+	// Sticky routing is off, or Temporal would keep handing the tasks to
+	// the worker that wrote the history.
+	options := worker.Options{StickyScheduleToStartTimeout: 0}
+	writer := worker.New(cl, queue, options)
+	registerWritten(writer)
+	require.NoError(t, writer.Start())
+	if _, err := cl.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: workflowId, TaskQueue: queue}, brickyName); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for historyLength(ctx, cl, workflowId) < 20 {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("the workflow never reached its wait: %v", tail(ctx, cl, workflowId))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	writer.Stop()
+	reader := worker.New(cl, queue, options)
+	registerReplayed(reader)
+	require.NoError(t, reader.Start())
+	t.Cleanup(reader.Stop)
+	for range 15 {
+		if cannotRun(ctx, cl, workflowId) {
+			return
+		}
+		if err := cl.SignalWorkflow(ctx, workflowId, "", "wake", nil); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatalf("the history never failed to replay, the record is not bricked: %v", tail(ctx, cl, workflowId))
+}
+
+// historyLength is how many events the workflow's history holds.
+func historyLength(ctx context.Context, cl client.Client, workflowId string) int64 {
+	d, err := cl.DescribeWorkflowExecution(ctx, workflowId, "")
+	if err != nil {
+		return 0
+	}
+	return d.GetWorkflowExecutionInfo().GetHistoryLength()
 }
 
 // Against a real dev server, opt-in (GRAPHENE_TEMPORAL_IT=1, TEMPORAL_CLI):
@@ -66,35 +137,7 @@ func TestABrickedRecordIsBuriedOnARealServer(t *testing.T) {
 	}
 	defer func() { _ = srv.Stop() }()
 	cl := srv.Client()
-
-	// The writer of the history, then another worker: a worker that has
-	// never seen the workflow replays it from the start, as a server's
-	// does after a restart.
-	first := worker.New(cl, wire.ServerQueue, worker.Options{})
-	first.RegisterWorkflow(bricky)
-	brickyActivities(first)
-	require.NoError(t, first.Start())
-	if _, err := cl.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "stand/brick", TaskQueue: wire.ServerQueue}, bricky); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(2 * time.Second)
-	first.Stop()
-	second := worker.New(cl, wire.ServerQueue, worker.Options{})
-	second.RegisterWorkflow(bricky)
-	brickyActivities(second)
-	require.NoError(t, second.Start())
-	defer second.Stop()
-
-	// The premise, on a real server: the second worker cannot replay the
-	// history, and the workflow task fails.
-	deadline := time.Now().Add(30 * time.Second)
-	for !hasEvent(ctx, cl, "stand/brick", enums.EVENT_TYPE_WORKFLOW_TASK_FAILED) {
-		if !time.Now().Before(deadline) {
-			t.Logf("DEBUG the workflow task never failed; events: %s", eventTypes(ctx, cl, "stand/brick"))
-			t.FailNow()
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+	brickedRecord(t, ctx, cl, "stand/brick", wire.ServerQueue)
 
 	const grace = 3 * time.Second
 	w := &Worker{deps: Deps{Client: cl, Log: xlog.New(xlog.NopCore{})}, burialGrace: grace}
@@ -116,38 +159,62 @@ func TestABrickedRecordIsBuriedOnARealServer(t *testing.T) {
 	require.Equal(t, "buried: its workflow task kept failing after the delete", reason)
 }
 
-// hasEvent reports whether the workflow's history holds an event of the
-// kind.
-func hasEvent(ctx context.Context, cl client.Client, workflowId string, kind enums.EventType) bool {
-	it := cl.GetWorkflowHistory(ctx, workflowId, "", false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-	for it.HasNext() {
-		ev, err := it.Next()
-		if err != nil {
-			return false
-		}
-		if ev.GetEventType() == kind {
-			return true
-		}
+// The delete through the door asks a stand first whether it is leased,
+// and that is a query against the stand. A stand that cannot answer —
+// its workflow tasks fail one after another — cannot hold a lease
+// either: a lease is a command, and none runs on it. On production the
+// stand's delete was refused right here, before any signal was sent.
+func TestAStandThatCannotAnswerHoldsNoLease(t *testing.T) {
+	if ok, err := strconv.ParseBool(os.Getenv("GRAPHENE_TEMPORAL_IT")); err != nil || !ok {
+		t.Skip("set GRAPHENE_TEMPORAL_IT=1 and TEMPORAL_CLI to run against a dev server")
 	}
-	return false
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	srv, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
+		ExistingPath:  os.Getenv("TEMPORAL_CLI"),
+		ClientOptions: &client.Options{},
+		LogLevel:      "error",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Stop() }()
+	cl := srv.Client()
+	brickedRecord(t, ctx, cl, "stand/brick", "brick")
+
+	// What the door sees when it asks the stand: no answer — refused
+	// while its task is in a failed state, or hanging while a retry is
+	// under way.
+	stands := entclient.Bind(standflow.New(0), cl, "brick")
+	qctx, cancelQuery := context.WithTimeout(ctx, standQueryTimeout)
+	defer cancelQuery()
+	_, err = stands.Describe(qctx, entity.ResourceID("brick"))
+	require.Error(t, err, "the premise: the stand cannot be queried")
+
+	w := &Worker{deps: Deps{Client: cl, Log: xlog.New(xlog.NopCore{})}, standDef: standflow.New(0)}
+	stand, leased, err := w.LeasedStandOf(ctx, "stand/brick")
+	require.NoError(t, err)
+	require.Equal(t, "brick", stand)
+	require.False(t, leased)
 }
 
-// eventTypes is the workflow's history as a count per event kind, for a
-// failure message.
-func eventTypes(ctx context.Context, cl client.Client, workflowId string) string {
+// tail is the last events of the workflow, for a failure message.
+func tail(ctx context.Context, cl client.Client, workflowId string) []string {
 	it := cl.GetWorkflowHistory(ctx, workflowId, "", false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-	counts := map[enums.EventType]int{}
-	var last []string
+	var out []string
 	for it.HasNext() {
 		ev, err := it.Next()
 		if err != nil {
 			break
 		}
-		counts[ev.GetEventType()]++
-		last = append(last, ev.GetEventType().String())
-		if len(last) > 12 {
-			last = last[1:]
+		line := fmt.Sprintf("%d %s %s", ev.GetEventId(), strings.TrimPrefix(ev.GetEventType().String(), "EVENT_TYPE_"), ev.GetEventTime().AsTime().Format("15:04:05.000"))
+		if a := ev.GetWorkflowTaskStartedEventAttributes(); a != nil {
+			line += " by " + a.GetIdentity()
+		}
+		out = append(out, line)
+		if len(out) > 10 {
+			out = out[1:]
 		}
 	}
-	return fmt.Sprintf("%v; last %v", counts, last)
+	return out
 }
