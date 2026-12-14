@@ -659,6 +659,61 @@ func TestFullContour(t *testing.T) {
 		})
 	}
 
+	// A stand that is over with records still alive — buried, or ended
+	// without its cleanup — has them taken down by the server's tick, as
+	// a dead run has, bytes included. On production one stand held 521
+	// artifact records for three months behind it.
+	deadStand, deadStandVolume := "run-e2e-dead-stand", "graphene-e2e-dead-stand-"+runId
+	t.Cleanup(func() { _ = exec.Command("docker", "volume", "rm", "-f", deadStandVolume).Run() })
+	deadStandWorker := command(ctx, pipelineBin, nil,
+		"GRAPHENE_ROLE=run",
+		"GRAPHENE_RUN_ID="+deadStand,
+		"GRAPHENE_ADDRESS="+doorAddr,
+		"GRAPHENE_NAMESPACE=default",
+		"GRAPHENE_TOKEN="+runToken,
+		"GRAPHENE_IMAGE="+pipelineBin,
+		"GRAPHENE_INSECURE=1",
+	)
+	if err := deadStandWorker.Start(); err != nil {
+		t.Fatalf("start the dead stand's run worker: %v", err)
+	}
+	defer stop(deadStandWorker)
+	deadStandParams, _ := json.Marshal(map[string]any{
+		"agentId": agentId, "markerDir": t.TempDir(), "keep": time.Hour,
+		"volumeName": deadStandVolume, "artifactName": "e2e-report-dead-stand", "hold": time.Duration(0),
+	})
+	deadStandBody, _ := json.Marshal(map[string]any{
+		"runId": deadStand, "pipeline": "e2e", "params": base64.StdEncoding.EncodeToString(deadStandParams),
+	})
+	if resp := doJSON(ctx, t, http.MethodPost,
+		"http://"+doorAddr+"/graphene.management.v1.RunsAPI/StartRun", adminToken, deadStandBody); resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("start the run whose stand dies: %s: %s", resp.Status, raw)
+	} else {
+		_ = resp.Body.Close()
+	}
+	awaitTrue(ctx, t, "the run whose stand dies completed and handed its records to the stand", func() bool {
+		return runHasStatus(ctx, t, doorAddr, deadStand, "completed") &&
+			len(recordsOf("docker-volume", deadStandVolume)) == 1 &&
+			len(recordsOf("artifact", "e2e-report-dead-stand")) == 1
+	})
+	// The stand ends from outside, without its cleanup — as one that
+	// cannot replay its history is buried, or as one that crashed.
+	if err := srv.Client().TerminateWorkflow(ctx, "stand/e2e", "", "ended without its cleanup"); err != nil {
+		t.Fatalf("end the stand as a dead one: %v", err)
+	}
+	// Awaited together with the run's own executor, or it outlives the
+	// contour: the reaper stops it on a tick after the run is over.
+	awaitTrue(ctx, t, "the dead stand's records are taken down with their bytes", func() bool {
+		left, _ := filepath.Glob(filepath.Join(blobDir, "default", "blobs", "*"))
+		return len(recordsOf("docker-volume", deadStandVolume)) == 0 &&
+			len(recordsOf("artifact", "e2e-report-dead-stand")) == 0 &&
+			len(left) == 0 &&
+			exec.Command("docker", "volume", "inspect", deadStandVolume).Run() != nil &&
+			!agentServes(agentData, deadStand)
+	})
+
 	// The stop is the price of every restart: nothing the door held may
 	// hold the process — the server is one pod by design, and for as
 	// long as it stops no agent, executor or console reaches anything.
@@ -844,6 +899,33 @@ type bearerTransport struct{ token string }
 func (b bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req.Header.Set("Authorization", "Bearer "+b.token)
 	return http.DefaultTransport.RoundTrip(req)
+}
+
+// agentServes reports whether the agent still keeps a container of the
+// run.
+func agentServes(agentData, runId string) bool {
+	entries, err := os.ReadDir(filepath.Join(agentData, "state"))
+	if err != nil {
+		return true // unknown: keep waiting
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), runId) {
+			return true
+		}
+	}
+	return false
+}
+
+// runHasStatus reads a run's status through the door.
+func runHasStatus(ctx context.Context, t *testing.T, doorAddr, runId, want string) bool {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"runId": runId})
+	resp := doJSON(ctx, t, http.MethodPost, "http://"+doorAddr+"/graphene.management.v1.RunsAPI/GetRun", adminToken, body)
+	defer func() { _ = resp.Body.Close() }()
+	var out struct {
+		Status string `json:"status"`
+	}
+	return json.NewDecoder(resp.Body).Decode(&out) == nil && out.Status == want
 }
 
 // awaiting is awaitTrue that says what the run was doing when it did
