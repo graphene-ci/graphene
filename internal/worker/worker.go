@@ -2760,6 +2760,31 @@ func (s *Worker) ownerOpen(ctx context.Context, workflowId string) bool {
 	return desc.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING
 }
 
+// RunHolds reports whether a run still holds anything: it is open, or
+// records it made are alive. Those records are served by the run's
+// workers — its host on run/<id>, its executors on the machines — and
+// the workers carry the run's token: a record kept on a stand outlives
+// its run by days, and its workers must keep the door for as long. On
+// doubt it says no; the caller is deciding about a credential.
+func (s *Worker) RunHolds(ctx context.Context, runId id.RunId) bool {
+	if strings.ContainsRune(string(runId), '\'') {
+		return false
+	}
+	desc, err := s.deps.Client.DescribeWorkflowExecution(ctx, "run/"+string(runId), "")
+	var gone *serviceerror.NotFound
+	switch {
+	case err == nil && desc.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING:
+		return true
+	case err != nil && !errors.As(err, &gone):
+		return false
+	}
+	resp, err := s.deps.Client.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{
+		Query: fmt.Sprintf("ExecutionStatus = 'Running' AND (%s = '%s=%s' OR TaskQueue = '%s')",
+			entdefine.SearchAttrLabels.GetName(), wire.LabelRun, runId, wire.RunQueue(runId)),
+	})
+	return err == nil && resp.GetCount() > 0
+}
+
 // queueHasLiveEntities reports whether any open entity workflow still
 // serves its lifecycle from this task queue.
 func (s *Worker) queueHasLiveEntities(ctx context.Context, queue string) bool {

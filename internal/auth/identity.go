@@ -22,16 +22,24 @@ import (
 // Minter issues and verifies the SHORT-LIVED tokens of runs and
 // agents. They are signed, not stored: verification needs no lookup,
 // and a token dies with its deadline — a run's past it only while its
-// run is still open, which the door checks.
+// run is still alive, which the door checks.
 type Minter struct {
 	key []byte
-	// runAlive answers whether a run is still open. It is what keeps a
-	// run's token valid past its deadline: the worker of a run that
-	// outlives the deadline must go on polling, and a run that is over
-	// takes its token with it.
-	runAlive func(runId string) bool
+	// runAlive answers whether a run is still alive: open, or holding
+	// records its workers serve. It is what keeps a run's token valid
+	// past its deadline: the workers of a run or of its records that
+	// outlive the deadline must go on polling, and a run with nothing
+	// left takes its token with it. The run is asked about in the namespace
+	// the token acts in: that is where the run lives, and the server's
+	// own namespace holds no tenant's runs.
+	runAlive func(namespace, runId string) bool
 	aliveMu  sync.Mutex
-	alive    map[string]aliveAnswer
+	alive    map[aliveKey]aliveAnswer
+}
+
+// aliveKey names one run: the same id in two namespaces is two runs.
+type aliveKey struct {
+	namespace, runId string
 }
 
 // aliveAnswer is one remembered answer about a run.
@@ -44,33 +52,34 @@ type aliveAnswer struct {
 // poll is the busiest thing a worker does.
 const aliveMemory = 15 * time.Second
 
-// WithRunAlive teaches the minter how to tell an open run.
-func (m *Minter) WithRunAlive(alive func(runId string) bool) *Minter {
+// WithRunAlive teaches the minter how to tell a live run.
+func (m *Minter) WithRunAlive(alive func(namespace, runId string) bool) *Minter {
 	m.runAlive = alive
 	return m
 }
 
 // runOpen is the alive check, remembered for a moment. A minter that was
 // taught nothing, or never asked, says no run is open.
-func (m *Minter) runOpen(runId string) bool {
+func (m *Minter) runOpen(namespace, runId string) bool {
 	if m.runAlive == nil {
 		return false
 	}
+	key := aliveKey{namespace: namespace, runId: runId}
 	m.aliveMu.Lock()
-	if a, ok := m.alive[runId]; ok && time.Since(a.at) < aliveMemory {
+	if a, ok := m.alive[key]; ok && time.Since(a.at) < aliveMemory {
 		m.aliveMu.Unlock()
 		return a.open
 	}
 	m.aliveMu.Unlock()
-	open := m.runAlive(runId)
+	open := m.runAlive(namespace, runId)
 	m.aliveMu.Lock()
 	if len(m.alive) >= 1<<10 {
 		clear(m.alive) // bounded: a long-lived server sees many runs
 	}
 	if m.alive == nil {
-		m.alive = map[string]aliveAnswer{}
+		m.alive = map[aliveKey]aliveAnswer{}
 	}
-	m.alive[runId] = aliveAnswer{open: open, at: time.Now()}
+	m.alive[key] = aliveAnswer{open: open, at: time.Now()}
 	m.aliveMu.Unlock()
 	return open
 }
@@ -158,7 +167,7 @@ func (m *Minter) Verify(token string) (authz.Identity, string, bool) {
 	if time.Now().Unix() > p.Exp {
 		// Past its deadline a run's token is only as alive as its run.
 		runId, isRun := strings.CutPrefix(sub.Name, "run/")
-		if p.Role != string(RoleRun) || sub.Kind != authz.SubjectServiceAccount || !isRun || !m.runOpen(runId) {
+		if p.Role != string(RoleRun) || sub.Kind != authz.SubjectServiceAccount || !isRun || !m.runOpen(p.Ns, runId) {
 			return authz.Identity{}, "", false
 		}
 	}

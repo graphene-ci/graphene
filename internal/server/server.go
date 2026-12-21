@@ -27,7 +27,6 @@ import (
 	grpcprobe "github.com/gopherex/xprobe/pkg/transport/grpc"
 	"github.com/gopherex/xshutdown"
 	"github.com/soheilhy/cmux"
-	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
 	hv1 "google.golang.org/grpc/health/grpc_health_v1"
@@ -112,16 +111,6 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	stop.RegisterFnErr(func(context.Context) error { temporalClient.Close(); return nil })
 
 	minter := auth.NewMinter(cfg.SigningKey)
-	// A run's token outlives its deadline while its run is open. The run
-	// is where Temporal says it is: the first workers of a day-long run
-	// lost their token at midnight and polled a closed door until the
-	// server was restarted.
-	minter.WithRunAlive(func(runId string) bool {
-		ctx, cancel := context.WithTimeout(stop.Context(), runAliveTimeout)
-		defer cancel()
-		d, err := temporalClient.DescribeWorkflowExecution(ctx, "run/"+runId, "")
-		return err == nil && d.GetWorkflowExecutionInfo().GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_RUNNING
-	})
 	authn := auth.New(cfg.Tokens).WithMinter(minter)
 	registry := agents.New(cfg.AgentHeartbeat, log.With(xlog.String("component", "agents")))
 	// A minted agent credential renews over the live session.
@@ -299,6 +288,21 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 			return false
 		}
 		return b.Worker.AgentExists(stop.Context(), agentId)
+	})
+	// A run's token outlives its deadline while the run holds anything:
+	// it is open, or records it made are alive and its workers serve
+	// them. The run is looked up in the namespace the token acts in:
+	// asked in the server's own namespace, a tenant's day-long run was
+	// never found, and its workers lost the door at the deadline, their
+	// records buried with the cloud resources they held.
+	minter.WithRunAlive(func(namespace, runId string) bool {
+		b, err := bundles.Get(namespace)
+		if err != nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(stop.Context(), runAliveTimeout)
+		defer cancel()
+		return b.Worker.RunHolds(ctx, id.RunId(runId))
 	})
 	// ONE namespace exists by construction: the SYSTEM one, where the
 	// installation itself lives. "default" is a convention, not a
@@ -885,8 +889,8 @@ func fileSHA256(path string) (string, error) {
 const runAliveTimeout = 5 * time.Second
 
 // runTokenLife bounds a run token for a run that ends: shorter than
-// anything worth stealing. A run still open at the deadline keeps its
-// token until it closes.
+// anything worth stealing. A run still alive at the deadline — open, or
+// with records of it alive — keeps its token until nothing of it is left.
 const runTokenLife = 24 * time.Hour
 
 // buildTokenLife bounds a materialization's registry token: a build is

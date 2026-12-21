@@ -123,9 +123,9 @@ func TestRunTokenOutlivesItsDeadlineWhileTheRunIsOpen(t *testing.T) {
 			m := NewMinter("k")
 			asks := 0
 			if c.taught {
-				m.WithRunAlive(func(runId string) bool {
+				m.WithRunAlive(func(namespace, runId string) bool {
 					asks++
-					return runId == "long-one" && c.open
+					return namespace == "ns" && runId == "long-one" && c.open
 				})
 			}
 			runToken, err := m.Mint(run, "ns", string(RoleRun), -time.Second)
@@ -159,10 +159,39 @@ func TestRunTokenOutlivesItsDeadlineWhileTheRunIsOpen(t *testing.T) {
 	}
 }
 
+// A run is looked up in the namespace its token acts in: runs live in
+// their tenant's namespace, and one open run does not keep alive the
+// token of its namesake in another.
+func TestRunTokenAsksAboutTheRunOfItsNamespace(t *testing.T) {
+	t.Parallel()
+	m := NewMinter("k").WithRunAlive(func(namespace, runId string) bool {
+		return namespace == "t-tenant" && runId == "long-one"
+	})
+	run := authz.Subject{Kind: authz.SubjectServiceAccount, Name: "run/long-one"}
+	for _, c := range []struct {
+		namespace string
+		accepted  bool
+	}{
+		{namespace: "t-tenant", accepted: true},
+		{namespace: "t-other"},
+	} {
+		t.Run(c.namespace, func(t *testing.T) {
+			t.Parallel()
+			token, err := m.Mint(run, c.namespace, string(RoleRun), -time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, ok := m.Verify(token); ok != c.accepted {
+				t.Fatalf("run token of %s accepted = %v, want %v", c.namespace, ok, c.accepted)
+			}
+		})
+	}
+}
+
 // Within its deadline a token needs no run to be open.
 func TestLiveRunTokenNeedsNoRun(t *testing.T) {
 	t.Parallel()
-	m := NewMinter("k").WithRunAlive(func(string) bool { return false })
+	m := NewMinter("k").WithRunAlive(func(string, string) bool { return false })
 	token, err := m.Mint(authz.Subject{Kind: authz.SubjectServiceAccount, Name: "run/x"}, "ns", string(RoleRun), time.Hour)
 	if err != nil {
 		t.Fatal(err)
