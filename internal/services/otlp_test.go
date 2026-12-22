@@ -11,9 +11,11 @@ import (
 
 	"github.com/gopherex/xlog"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/proto"
@@ -138,6 +140,97 @@ func countKey(span *tracepb.Span, key string) int {
 		}
 	}
 	return n
+}
+
+// A payload cannot put a signal into another tenant's view: a namespace
+// it names anywhere — twice on the resource, on a log record, a data
+// point of any kind, a span, a scope, in the spelling a normalizing store
+// gives it — is dropped, and the token's is the one namespace left.
+func TestOTLPKeepsOnlyTheDoorsNamespace(t *testing.T) {
+	t.Parallel()
+	foreign := func() []*commonpb.KeyValue {
+		return []*commonpb.KeyValue{strKV("graphene.namespace", "victim"), strKV("graphene_namespace", "victim"),
+			strKV("graphene-namespace", "victim"), strKV("keep", "me")}
+	}
+	resource := func() *resourcepb.Resource {
+		return &resourcepb.Resource{Attributes: append(foreign(), strKV("graphene.namespace", "victim2"))}
+	}
+	scope := func() *commonpb.InstrumentationScope { return &commonpb.InstrumentationScope{Attributes: foreign()} }
+	ctx := auth.WithPrincipal(context.Background(), auth.Principal{Role: auth.RoleRun, Namespace: "t-tenant"})
+	o := &OTLP{Log: xlog.New(xlog.NopCore{})}
+
+	// check walks every attribute list of a batch: the resource names the
+	// token's namespace exactly once, nothing else names one, the rest stays.
+	check := func(t *testing.T, res *resourcepb.Resource, lists ...[]*commonpb.KeyValue) {
+		t.Helper()
+		var names []string
+		for _, kv := range res.GetAttributes() {
+			if namespaceKey(kv.GetKey()) {
+				names = append(names, kv.GetKey()+"="+kv.GetValue().GetStringValue())
+			}
+		}
+		if len(names) != 1 || names[0] != "graphene.namespace=t-tenant" {
+			t.Fatalf("resource names %v, want only graphene.namespace=t-tenant", names)
+		}
+		for i, list := range lists {
+			kept := false
+			for _, kv := range list {
+				if namespaceKey(kv.GetKey()) && kv.GetValue().GetStringValue() != "t-tenant" {
+					t.Fatalf("list %d still names %s=%s", i, kv.GetKey(), kv.GetValue().GetStringValue())
+				}
+				kept = kept || kv.GetKey() == "keep"
+			}
+			if !kept {
+				t.Fatalf("list %d lost an attribute that is not a namespace", i)
+			}
+		}
+	}
+
+	t.Run("logs", func(t *testing.T) {
+		t.Parallel()
+		rec := &logspb.LogRecord{Attributes: foreign()}
+		rl := &logspb.ResourceLogs{Resource: resource(), ScopeLogs: []*logspb.ScopeLogs{{Scope: scope(), LogRecords: []*logspb.LogRecord{rec}}}}
+		if _, err := o.OTLPLogs().Export(ctx, &collogspb.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{rl}}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, rl.GetResource(), rl.GetScopeLogs()[0].GetScope().GetAttributes(), rec.GetAttributes())
+	})
+	t.Run("server's own logs", func(t *testing.T) {
+		t.Parallel()
+		rec := &logspb.LogRecord{Attributes: foreign()}
+		rl := &logspb.ResourceLogs{Resource: resource(), ScopeLogs: []*logspb.ScopeLogs{{Scope: scope(), LogRecords: []*logspb.LogRecord{rec}}}}
+		o.ForwardLogs(context.Background(), "t-tenant", &collogspb.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{rl}})
+		check(t, rl.GetResource(), rl.GetScopeLogs()[0].GetScope().GetAttributes(), rec.GetAttributes())
+	})
+	t.Run("metrics", func(t *testing.T) {
+		t.Parallel()
+		gauge := &metricspb.NumberDataPoint{Attributes: foreign()}
+		sum := &metricspb.NumberDataPoint{Attributes: foreign()}
+		hist := &metricspb.HistogramDataPoint{Attributes: foreign()}
+		exp := &metricspb.ExponentialHistogramDataPoint{Attributes: foreign()}
+		summary := &metricspb.SummaryDataPoint{Attributes: foreign()}
+		rm := &metricspb.ResourceMetrics{Resource: resource(), ScopeMetrics: []*metricspb.ScopeMetrics{{Scope: scope(), Metrics: []*metricspb.Metric{
+			{Name: "g", Data: &metricspb.Metric_Gauge{Gauge: &metricspb.Gauge{DataPoints: []*metricspb.NumberDataPoint{gauge}}}},
+			{Name: "s", Data: &metricspb.Metric_Sum{Sum: &metricspb.Sum{DataPoints: []*metricspb.NumberDataPoint{sum}}}},
+			{Name: "h", Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{DataPoints: []*metricspb.HistogramDataPoint{hist}}}},
+			{Name: "e", Data: &metricspb.Metric_ExponentialHistogram{ExponentialHistogram: &metricspb.ExponentialHistogram{DataPoints: []*metricspb.ExponentialHistogramDataPoint{exp}}}},
+			{Name: "q", Data: &metricspb.Metric_Summary{Summary: &metricspb.Summary{DataPoints: []*metricspb.SummaryDataPoint{summary}}}},
+		}}}}
+		if _, err := o.OTLPMetrics().Export(ctx, &colmetricspb.ExportMetricsServiceRequest{ResourceMetrics: []*metricspb.ResourceMetrics{rm}}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, rm.GetResource(), rm.GetScopeMetrics()[0].GetScope().GetAttributes(),
+			gauge.GetAttributes(), sum.GetAttributes(), hist.GetAttributes(), exp.GetAttributes(), summary.GetAttributes())
+	})
+	t.Run("traces", func(t *testing.T) {
+		t.Parallel()
+		span := &tracepb.Span{Name: "s", Attributes: foreign()}
+		rs := &tracepb.ResourceSpans{Resource: resource(), ScopeSpans: []*tracepb.ScopeSpans{{Scope: scope(), Spans: []*tracepb.Span{span}}}}
+		if _, err := o.Export(ctx, &coltracepb.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{rs}}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, rs.GetResource(), rs.GetScopeSpans()[0].GetScope().GetAttributes(), span.GetAttributes())
+	})
 }
 
 func strKV(k, v string) *commonpb.KeyValue {

@@ -102,7 +102,7 @@ func TestRegistryDoorAdmitsBindings(t *testing.T) {
 func TestRuleLessRouteRefusesBindings(t *testing.T) {
 	d := Deps{Auth: auth.New(nil), Gate: &fakeGate{}}
 	h := d.requireRole(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("reached") }), nil, auth.RoleRun)
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/write", nil)
+	r := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
 	r.Header.Set("Authorization", "Bearer sa-token")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
