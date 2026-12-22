@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,8 +11,14 @@ import (
 
 	"github.com/gopherex/xlog"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/graphene-ci/graphene/internal/auth"
 )
 
 // A backend that stops answering must not hold the exporter's call: the
@@ -52,6 +59,69 @@ func TestOTLPForwardDoesNotWaitForTheBackend(t *testing.T) {
 	if got := o.Dropped(); got < 10 {
 		t.Fatalf("dropped %d, want at least 10", got)
 	}
+}
+
+// A span whose correlation rides only on its resource — what a workload
+// container's SDK sends through the machine's intake — reaches the
+// backend with it on the span too: trace backends search span tags, and
+// VictoriaTraces does not match resource attributes by their plain name.
+// A span's own value is kept.
+func TestOTLPPutsTheCorrelationOnEverySpan(t *testing.T) {
+	t.Parallel()
+	got := make(chan []byte, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		got <- raw
+	}))
+	defer backend.Close()
+	o := &OTLP{Traces: backend.URL, Log: xlog.New(xlog.NopCore{})}
+	ctx := auth.WithPrincipal(context.Background(), auth.Principal{Role: auth.RoleRun, Namespace: "t-tenant"})
+	req := &coltracepb.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{
+		Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{
+			strKV("service.name", "trino"), strKV("graphene.run", "r-1"), strKV("graphene.agent", "engine-1"),
+			strKV("graphene.role", "workload"),
+		}},
+		ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{
+			{Name: "query"},
+			{Name: "own", Attributes: []*commonpb.KeyValue{strKV("graphene.agent", "own")}},
+		}}},
+	}}}
+	if _, err := o.Export(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var sent coltracepb.ExportTraceServiceRequest
+	if err := proto.Unmarshal(<-got, &sent); err != nil {
+		t.Fatal(err)
+	}
+	attrs := func(span *tracepb.Span) map[string]string {
+		out := map[string]string{}
+		for _, kv := range span.GetAttributes() {
+			out[kv.GetKey()] = kv.GetValue().GetStringValue()
+		}
+		return out
+	}
+	spans := sent.GetResourceSpans()[0].GetScopeSpans()[0].GetSpans()
+	for _, c := range []struct {
+		span int
+		want map[string]string
+	}{
+		{0, map[string]string{"graphene.run": "r-1", "graphene.agent": "engine-1", "graphene.namespace": "t-tenant"}},
+		{1, map[string]string{"graphene.run": "r-1", "graphene.agent": "own", "graphene.namespace": "t-tenant"}},
+	} {
+		have := attrs(spans[c.span])
+		for k, v := range c.want {
+			if have[k] != v {
+				t.Fatalf("span %q: %s = %q, want %q (all: %v)", spans[c.span].GetName(), k, have[k], v, have)
+			}
+		}
+		if _, ok := have["service.name"]; ok {
+			t.Fatalf("span %q got a resource attribute that is not correlation: %v", spans[c.span].GetName(), have)
+		}
+	}
+}
+
+func strKV(k, v string) *commonpb.KeyValue {
+	return &commonpb.KeyValue{Key: k, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: v}}}
 }
 
 // The queue is bounded by bytes as well as by count: large payloads are

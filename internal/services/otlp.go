@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/graphene-ci/graphene/internal/auth"
@@ -232,6 +234,7 @@ func (o *OTLP) Export(ctx context.Context, req *coltracepb.ExportTraceServiceReq
 	}
 	for _, rs := range req.GetResourceSpans() {
 		stampNamespace(rs.GetResource(), namespace)
+		correlateSpans(rs)
 	}
 	o.forward(ctx, "traces", o.Traces, req)
 	o.publish(telemetry.RouteSpans(namespace, req))
@@ -278,6 +281,37 @@ func (o otlpMetrics) Export(ctx context.Context, req *colmetricspb.ExportMetrics
 
 // Close is kept for the composition root's symmetry.
 func (o *OTLP) Close() {}
+
+// spanCorrelation are the resource attributes every span of the
+// resource also carries.
+var spanCorrelation = []string{"graphene.namespace", "graphene.run", "graphene.agent", "graphene.role"}
+
+// correlateSpans copies the correlation from the resource onto each span
+// that does not say it itself. A record's trace is found by span tags,
+// and a backend need not match resource attributes by them —
+// VictoriaTraces does not under their plain name — so a workload's spans,
+// whose correlation the machine's intake puts on the resource only, were
+// stored and never found.
+func correlateSpans(rs *tracepb.ResourceSpans) {
+	var carried []*commonpb.KeyValue
+	for _, kv := range rs.GetResource().GetAttributes() {
+		if slices.Contains(spanCorrelation, kv.GetKey()) {
+			carried = append(carried, kv)
+		}
+	}
+	if len(carried) == 0 {
+		return
+	}
+	for _, ss := range rs.GetScopeSpans() {
+		for _, span := range ss.GetSpans() {
+			for _, kv := range carried {
+				if !slices.ContainsFunc(span.GetAttributes(), func(own *commonpb.KeyValue) bool { return own.GetKey() == kv.GetKey() }) {
+					span.Attributes = append(span.Attributes, kv)
+				}
+			}
+		}
+	}
+}
 
 // stampNamespace upserts graphene.namespace on the resource — the
 // caller's token decides, never the payload.
