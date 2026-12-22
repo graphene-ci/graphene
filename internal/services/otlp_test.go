@@ -83,8 +83,11 @@ func TestOTLPPutsTheCorrelationOnEverySpan(t *testing.T) {
 		}},
 		ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{
 			{Name: "query"},
-			{Name: "own", Attributes: []*commonpb.KeyValue{strKV("graphene.agent", "own")}},
+			{Name: "own", Attributes: []*commonpb.KeyValue{strKV("graphene.agent", "own"), strKV("graphene.namespace", "t-other")}},
 		}}},
+	}, {
+		// No resource at all: the namespace is the token's all the same.
+		ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{{Name: "bare"}}}},
 	}}}
 	if _, err := o.Export(ctx, req); err != nil {
 		t.Fatal(err)
@@ -117,7 +120,24 @@ func TestOTLPPutsTheCorrelationOnEverySpan(t *testing.T) {
 		if _, ok := have["service.name"]; ok {
 			t.Fatalf("span %q got a resource attribute that is not correlation: %v", spans[c.span].GetName(), have)
 		}
+		if n := countKey(spans[c.span], "graphene.namespace"); n != 1 {
+			t.Fatalf("span %q carries graphene.namespace %d times", spans[c.span].GetName(), n)
+		}
 	}
+	bare := sent.GetResourceSpans()[1]
+	if got := attrs(bare.GetScopeSpans()[0].GetSpans()[0])["graphene.namespace"]; got != "t-tenant" {
+		t.Fatalf("a span without a resource: graphene.namespace = %q, want t-tenant", got)
+	}
+}
+
+func countKey(span *tracepb.Span, key string) int {
+	n := 0
+	for _, kv := range span.GetAttributes() {
+		if kv.GetKey() == key {
+			n++
+		}
+	}
+	return n
 }
 
 func strKV(k, v string) *commonpb.KeyValue {

@@ -210,7 +210,7 @@ func (o *OTLP) warnOnce(signal string) {
 // no gRPC round-trip and no token, the caller IS the server.
 func (o *OTLP) ForwardLogs(ctx context.Context, namespace string, req *collogspb.ExportLogsServiceRequest) {
 	for _, rl := range req.GetResourceLogs() {
-		stampNamespace(rl.GetResource(), namespace)
+		rl.Resource = stampNamespace(rl.GetResource(), namespace)
 	}
 	o.forward(ctx, "logs", o.Logs, req)
 	o.publish(telemetry.RouteLogs(namespace, req))
@@ -233,7 +233,7 @@ func (o *OTLP) Export(ctx context.Context, req *coltracepb.ExportTraceServiceReq
 		return nil, err
 	}
 	for _, rs := range req.GetResourceSpans() {
-		stampNamespace(rs.GetResource(), namespace)
+		rs.Resource = stampNamespace(rs.GetResource(), namespace)
 		correlateSpans(rs)
 	}
 	o.forward(ctx, "traces", o.Traces, req)
@@ -254,7 +254,7 @@ func (o otlpLogs) Export(ctx context.Context, req *collogspb.ExportLogsServiceRe
 		return nil, err
 	}
 	for _, rl := range req.GetResourceLogs() {
-		stampNamespace(rl.GetResource(), namespace)
+		rl.Resource = stampNamespace(rl.GetResource(), namespace)
 	}
 	o.forward(ctx, "logs", o.Logs, req)
 	o.publish(telemetry.RouteLogs(namespace, req))
@@ -272,7 +272,7 @@ func (o otlpMetrics) Export(ctx context.Context, req *colmetricspb.ExportMetrics
 		return nil, err
 	}
 	for _, rm := range req.GetResourceMetrics() {
-		stampNamespace(rm.GetResource(), namespace)
+		rm.Resource = stampNamespace(rm.GetResource(), namespace)
 	}
 	o.forward(ctx, "metrics", o.Metrics, req)
 	o.publish(telemetry.RouteMetrics(namespace, req))
@@ -291,7 +291,8 @@ var spanCorrelation = []string{"graphene.namespace", "graphene.run", "graphene.a
 // and a backend need not match resource attributes by them —
 // VictoriaTraces does not under their plain name — so a workload's spans,
 // whose correlation the machine's intake puts on the resource only, were
-// stored and never found.
+// stored and never found. The namespace is the door's, never the
+// span's: a span that names another one says it no more.
 func correlateSpans(rs *tracepb.ResourceSpans) {
 	var carried []*commonpb.KeyValue
 	for _, kv := range rs.GetResource().GetAttributes() {
@@ -304,6 +305,7 @@ func correlateSpans(rs *tracepb.ResourceSpans) {
 	}
 	for _, ss := range rs.GetScopeSpans() {
 		for _, span := range ss.GetSpans() {
+			span.Attributes = slices.DeleteFunc(span.Attributes, func(own *commonpb.KeyValue) bool { return own.GetKey() == "graphene.namespace" })
 			for _, kv := range carried {
 				if !slices.ContainsFunc(span.GetAttributes(), func(own *commonpb.KeyValue) bool { return own.GetKey() == kv.GetKey() }) {
 					span.Attributes = append(span.Attributes, kv)
@@ -315,18 +317,20 @@ func correlateSpans(rs *tracepb.ResourceSpans) {
 
 // stampNamespace upserts graphene.namespace on the resource — the
 // caller's token decides, never the payload.
-func stampNamespace(res *resourcepb.Resource, namespace string) {
+func stampNamespace(res *resourcepb.Resource, namespace string) *resourcepb.Resource {
 	if res == nil {
-		return
+		// A batch without a resource is the caller's all the same.
+		res = &resourcepb.Resource{}
 	}
 	for _, kv := range res.Attributes {
 		if kv.GetKey() == "graphene.namespace" {
 			kv.Value = &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: namespace}}
-			return
+			return res
 		}
 	}
 	res.Attributes = append(res.Attributes, &commonpb.KeyValue{
 		Key:   "graphene.namespace",
 		Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: namespace}},
 	})
+	return res
 }
