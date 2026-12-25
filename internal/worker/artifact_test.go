@@ -68,10 +68,10 @@ func (c *artifactClient) ExecuteWorkflow(context.Context, client.StartWorkflowOp
 }
 
 var (
-	first  = ref.BlobRef{Location: "artifacts/first/1", Digest: "sha256:first"}
-	again  = ref.BlobRef{Location: "artifacts/first/2", Digest: "sha256:first"}
-	before = ref.BlobRef{Location: "blobs/first", Digest: "sha256:first"} // of a server that shared locations
-	second = ref.BlobRef{Location: "artifacts/second/1", Digest: "sha256:second"}
+	first  = ref.BlobRef{Location: "artifacts/f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1/00000000-0000-4000-8000-000000000001", Digest: "sha256:first"}
+	again  = ref.BlobRef{Location: "artifacts/f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1/00000000-0000-4000-8000-000000000002", Digest: "sha256:first"}
+	before = ref.BlobRef{Location: "blobs/f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", Digest: "sha256:first"} // of a server that shared locations
+	second = ref.BlobRef{Location: "artifacts/5252525252525252525252525252525252525252525252525252525252525252/00000000-0000-4000-8000-000000000001", Digest: "sha256:second"}
 )
 
 // An artifact declared again attaches to the live record of that name.

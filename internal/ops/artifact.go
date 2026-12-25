@@ -58,6 +58,9 @@ func (o *ArtifactOps) Delete(ctx context.Context, _ id.ArtifactId, blobRef ref.B
 	if blob.Exclusive(blobRef.Location) {
 		return o.store.Delete(ctx, o.namespace, blobRef.Location)
 	}
+	if !blob.Shared(blobRef.Location) {
+		return nil // no upload ever lay there: not this record's to remove
+	}
 	_, err := o.store.Put(ctx, o.namespace, blob.ReleasedMark(blobRef.Location), strings.NewReader(""))
 	return err
 }

@@ -129,7 +129,7 @@ func (s *Worker) sweepReleased(ctx context.Context) (int, error) {
 	removed := 0
 	for _, mark := range marks {
 		location := blob.MarkedLocation(mark)
-		if used[location] {
+		if used[location] || !blob.Shared(location) {
 			continue // the mark waits for the records still there
 		}
 		// The bytes first: a mark without bytes is only looked at again.

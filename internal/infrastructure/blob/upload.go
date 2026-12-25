@@ -1,6 +1,8 @@
 package blob
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 
 	"github.com/google/uuid"
@@ -25,11 +27,29 @@ const (
 // sha256: "artifacts/<sha256>/<upload>".
 func UploadLocation(sum string) string { return uploads + sum + "/" + uuid.NewString() }
 
-// Exclusive reports whether a location belongs to one upload. The others
-// are of the form "blobs/<sha256>" and may be shared by several records.
+// Exclusive reports whether a location is exactly what UploadLocation
+// makes. Bytes are removed on the strength of it and the location comes
+// from the caller, so nothing that merely resembles one passes — a path
+// that climbs out of it above all.
 func Exclusive(location string) bool {
 	sum, upload, ok := strings.Cut(strings.TrimPrefix(location, uploads), "/")
-	return strings.HasPrefix(location, uploads) && ok && sum != "" && upload != ""
+	if !ok || !strings.HasPrefix(location, uploads) || !isDigest(sum) {
+		return false
+	}
+	parsed, err := uuid.Parse(upload)
+	return err == nil && parsed.String() == upload
+}
+
+// Shared reports whether a location is the digest alone, "blobs/<sha256>",
+// as servers before v0.2.72 stored uploads: several records may use it.
+func Shared(location string) bool {
+	sum, ok := strings.CutPrefix(location, "blobs/")
+	return ok && isDigest(sum)
+}
+
+func isDigest(sum string) bool {
+	raw, err := hex.DecodeString(sum)
+	return err == nil && len(raw) == sha256.Size && strings.ToLower(sum) == sum
 }
 
 // ReleasedPrefix is where the marks of released shared locations lie.

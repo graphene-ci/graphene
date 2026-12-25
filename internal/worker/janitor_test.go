@@ -81,17 +81,17 @@ func TestSharedBytesOutliveAllButTheLastRecord(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := blob.NewFS(t.TempDir())
-	stored(t, store, "blobs/tuning", "artifacts/other/upload")
+	stored(t, store, "blobs/7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e", "artifacts/0707070707070707070707070707070707070707070707070707070707070707/00000000-0000-4000-8000-000000000001")
 	artifacts := ops.NewArtifactOps("ns", store)
-	c := &recordsClient{t: t, artifacts: map[string]string{"artifact/b": "blobs/tuning", "artifact/c": "artifacts/other/upload"}, describe: serviceerror.NewNotFound("no record")}
+	c := &recordsClient{t: t, artifacts: map[string]string{"artifact/b": "blobs/7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e", "artifact/c": "artifacts/0707070707070707070707070707070707070707070707070707070707070707/00000000-0000-4000-8000-000000000001"}, describe: serviceerror.NewNotFound("no record")}
 	w := &Worker{deps: Deps{Client: c, Namespace: "ns", Blobs: store, ArtifactOps: artifacts, Log: xlog.New(xlog.NopCore{})}}
-	shared := ref.BlobRef{Location: "blobs/tuning", Digest: "sha256:tuning"}
+	shared := ref.BlobRef{Location: "blobs/7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e", Digest: "sha256:tuning"}
 
 	require.NoError(t, artifacts.Delete(ctx, id.ArtifactId("a"), shared))
 	removed, err := w.sweepReleased(ctx)
 	require.NoError(t, err)
 	require.Zero(t, removed)
-	require.Contains(t, bytesAt(t, store), "blobs/tuning", "artifact/b still uses them")
+	require.Contains(t, bytesAt(t, store), "blobs/7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e", "artifact/b still uses them")
 
 	// One record that cannot be read may be the one that uses them.
 	delete(c.artifacts, "artifact/b")
@@ -99,13 +99,13 @@ func TestSharedBytesOutliveAllButTheLastRecord(t *testing.T) {
 	require.NoError(t, artifacts.Delete(ctx, id.ArtifactId("b"), shared))
 	_, err = w.sweepReleased(ctx)
 	require.Error(t, err)
-	require.Contains(t, bytesAt(t, store), "blobs/tuning", "removed on doubt")
+	require.Contains(t, bytesAt(t, store), "blobs/7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e", "removed on doubt")
 
 	delete(c.artifacts, "artifact/unreadable")
 	removed, err = w.sweepReleased(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 1, removed)
-	require.Equal(t, []string{"artifacts/other/upload"}, bytesAt(t, store), "the bytes and their mark are gone, the live upload is not")
+	require.Equal(t, []string{"artifacts/0707070707070707070707070707070707070707070707070707070707070707/00000000-0000-4000-8000-000000000001"}, bytesAt(t, store), "the bytes and their mark are gone, the live upload is not")
 }
 
 // The janitor removes what Temporal says has no record, and nothing when
@@ -145,7 +145,7 @@ func TestTheJanitorRemovesNothingOnDoubt(t *testing.T) {
 func TestAnArtifactRemovesItsOwnUpload(t *testing.T) {
 	t.Parallel()
 	store := blob.NewFS(t.TempDir())
-	mine, theirs := blob.UploadLocation("same"), blob.UploadLocation("same")
+	mine, theirs := blob.UploadLocation(strings.Repeat("5a", 32)), blob.UploadLocation(strings.Repeat("5a", 32))
 	stored(t, store, mine, theirs)
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
@@ -154,4 +154,18 @@ func TestAnArtifactRemovesItsOwnUpload(t *testing.T) {
 	_, err := env.ExecuteActivity(artifactflow.DeleteActivity, id.ArtifactId("a"), ref.BlobRef{Location: mine, Digest: "sha256:same"})
 	require.NoError(t, err)
 	require.Equal(t, []string{theirs}, bytesAt(t, store))
+}
+
+// A record whose spec names somebody else's bytes takes nothing along.
+func TestAnArtifactRemovesNoForeignBytes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := blob.NewFS(t.TempDir())
+	stored(t, store, "sources/s/tree.tgz")
+	artifacts := ops.NewArtifactOps("ns", store)
+	for _, location := range []string{"sources/s/tree.tgz", "artifacts/x/../../sources/s/tree.tgz", "blobs/../sources/s/tree.tgz"} {
+		require.NoError(t, artifacts.Delete(ctx, "a", ref.BlobRef{Location: location, Digest: "sha256:x"}))
+		require.NoError(t, artifacts.Discard(ctx, ref.BlobRef{Location: location}))
+	}
+	require.Equal(t, []string{"sources/s/tree.tgz"}, bytesAt(t, store), "neither removed nor marked")
 }

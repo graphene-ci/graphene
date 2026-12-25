@@ -36,8 +36,8 @@ func TestSharedAndOwnLocationsAgainstS3(t *testing.T) {
 		return err == nil
 	}, 30*time.Second, 200*time.Millisecond, "the server never answered")
 
-	const shared = "blobs/abc"
-	own := blob.UploadLocation("abc")
+	sum := strings.Repeat("ab", 32)
+	shared, own := "blobs/"+sum, blob.UploadLocation(sum)
 	for location, body := range map[string]string{shared: "x", own: "x", blob.ReleasedMark(shared): ""} {
 		_, err := store.Put(ctx, "ns", location, strings.NewReader(body))
 		require.NoError(t, err, location)
