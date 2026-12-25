@@ -237,8 +237,9 @@ func (o *OTLP) Export(ctx context.Context, req *coltracepb.ExportTraceServiceReq
 	if err != nil {
 		return nil, err
 	}
+	budget := spanCopyBudget
 	for _, rs := range req.GetResourceSpans() {
-		stampSpans(rs, namespace)
+		stampSpans(rs, namespace, &budget)
 	}
 	o.forward(ctx, "traces", o.Traces, req)
 	o.publish(live.RouteSpans(namespace, req))
@@ -377,6 +378,46 @@ func stampMetrics(rm *metricspb.ResourceMetrics, namespace string) {
 // resource also carries, next to the machine's labels.
 var spanCorrelation = []string{"graphene.namespace", "graphene.run", "graphene.agent", "graphene.role"}
 
+const (
+	// spanCopyBudget bounds the bytes one export grows by when correlation
+	// is copied onto its spans: a few hundred bytes a span is thousands of
+	// spans' worth, while one large attribute over many small spans would
+	// turn a request at the door's message limit into gigabytes.
+	spanCopyBudget = 16 << 20
+	// maxSpanLabels bounds how many labels of a machine its spans carry.
+	maxSpanLabels = 32
+)
+
+// spanCorrelationOf is what the resource gives each of its spans: the
+// correlation and the machine's labels, or nothing when that copy does not
+// fit what is left of the budget — the batch then keeps them on the
+// resource alone.
+func spanCorrelationOf(rs *tracepb.ResourceSpans, budget *int) []*commonpb.KeyValue {
+	var carried []*commonpb.KeyValue
+	labels, size := 0, 0
+	for _, kv := range rs.GetResource().GetAttributes() {
+		if strings.HasPrefix(kv.GetKey(), wire.TelemetryLabelPrefix) {
+			if labels++; labels > maxSpanLabels {
+				continue
+			}
+		} else if !slices.Contains(spanCorrelation, kv.GetKey()) {
+			continue
+		}
+		carried = append(carried, kv)
+		size += proto.Size(kv)
+	}
+	spans := 0
+	for _, ss := range rs.GetScopeSpans() {
+		spans += len(ss.GetSpans())
+	}
+	// More than one of each is a resource that repeats a key.
+	if spans == 0 || len(carried) > len(spanCorrelation)+maxSpanLabels || size > *budget/spans {
+		return nil
+	}
+	*budget -= size * spans
+	return carried
+}
+
 // stampSpans gives a trace batch the door's namespace and no other, and
 // copies the correlation from the resource onto each span that does not
 // say it itself. A record's trace is found by span tags, and a backend
@@ -384,14 +425,9 @@ var spanCorrelation = []string{"graphene.namespace", "graphene.run", "graphene.a
 // under their plain name — so a workload's spans, whose correlation the
 // machine's intake puts on the resource only, were stored and never
 // found.
-func stampSpans(rs *tracepb.ResourceSpans, namespace string) {
+func stampSpans(rs *tracepb.ResourceSpans, namespace string, budget *int) {
 	rs.Resource = stampNamespace(rs.GetResource(), namespace)
-	var carried []*commonpb.KeyValue
-	for _, kv := range rs.GetResource().GetAttributes() {
-		if slices.Contains(spanCorrelation, kv.GetKey()) || strings.HasPrefix(kv.GetKey(), wire.TelemetryLabelPrefix) {
-			carried = append(carried, kv)
-		}
-	}
+	carried := spanCorrelationOf(rs, budget)
 	for _, ss := range rs.GetScopeSpans() {
 		if ss.GetScope() != nil {
 			ss.Scope.Attributes = dropNamespace(ss.Scope.Attributes)

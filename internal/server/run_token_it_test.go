@@ -123,15 +123,17 @@ func TestARunTokenPastItsDeadlineServesWhileItsTenantRunHolds(t *testing.T) {
 	}
 	// A record the closed run "kept" made, still alive on a stand: its
 	// executor serves it under the run's token.
-	if _, err := tenantClient.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: "docker/kept-db", TaskQueue: "agent/db/run/kept",
-		TypedSearchAttributes: temporal.NewSearchAttributes(
-			temporal.NewSearchAttributeKeyKeyword("EntityKind").ValueSet("docker"),
-			temporal.NewSearchAttributeKeyKeywordList("EntityLabels").ValueSet([]string{"graphene.io/run=kept"}),
-		),
-	}, "docker"); err != nil {
-		t.Fatal(err)
-	}
+	// The tenant's search attributes come a moment after its namespace.
+	awaitTrue(ctx, t, "a record of the closed run starts", func() bool {
+		_, err = tenantClient.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID: "docker/kept-db", TaskQueue: "agent/db/run/kept",
+			TypedSearchAttributes: temporal.NewSearchAttributes(
+				temporal.NewSearchAttributeKeyKeyword("EntityKind").ValueSet("docker"),
+				temporal.NewSearchAttributeKeyKeywordList("EntityLabels").ValueSet([]string{"graphene.io/run=kept"}),
+			),
+		}, "docker")
+		return err == nil
+	})
 
 	minter := auth.NewMinter(signingKey)
 	conn, err := grpc.NewClient(door, grpc.WithTransportCredentials(insecure.NewCredentials()))

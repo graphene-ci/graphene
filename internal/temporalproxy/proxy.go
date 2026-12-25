@@ -51,7 +51,7 @@ func New(temporalHostPort string) (grpc.ServerOption, grpc.ServerOption, func() 
 	}
 
 	return grpc.ForceServerCodecV2(proxy.Codec()),
-		grpc.UnknownServiceHandler(proxy.TransparentHandler(director)),
+		grpc.UnknownServiceHandler(walled(proxy.TransparentHandler(director))),
 		backendConn.Close,
 		nil
 }

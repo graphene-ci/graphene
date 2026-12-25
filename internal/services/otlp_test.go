@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,50 @@ func TestOTLPPutsTheCorrelationOnEverySpan(t *testing.T) {
 	bare := sent.GetResourceSpans()[1]
 	if got := attrs(bare.GetScopeSpans()[0].GetSpans()[0])["graphene.namespace"]; got != "t-tenant" {
 		t.Fatalf("a span without a resource: graphene.namespace = %q, want t-tenant", got)
+	}
+}
+
+// The copy onto spans is bounded: one large attribute over many small
+// spans, in one batch or spread over several, does not multiply a request
+// into gigabytes, and a thousand labels are not all carried.
+func TestOTLPSpanCopyIsBounded(t *testing.T) {
+	t.Parallel()
+	ctx := auth.WithPrincipal(context.Background(), auth.Principal{Role: auth.RoleRun, Namespace: "t-tenant"})
+	o := &OTLP{Log: xlog.New(xlog.NopCore{})}
+	batch := func(spans int, attrs ...*commonpb.KeyValue) *tracepb.ResourceSpans {
+		ss := &tracepb.ScopeSpans{}
+		for range spans {
+			ss.Spans = append(ss.Spans, &tracepb.Span{Name: "s"})
+		}
+		return &tracepb.ResourceSpans{Resource: &resourcepb.Resource{Attributes: attrs}, ScopeSpans: []*tracepb.ScopeSpans{ss}}
+	}
+	large := strKV("graphene.run", strings.Repeat("x", 32<<10))
+	req := &coltracepb.ExportTraceServiceRequest{}
+	for range 50 {
+		req.ResourceSpans = append(req.ResourceSpans, batch(500, large))
+	}
+	before := proto.Size(req)
+	if _, err := o.Export(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if grown := proto.Size(req) - before; grown > spanCopyBudget+(2<<20) {
+		t.Fatalf("the request grew by %d bytes, budget %d", grown, spanCopyBudget)
+	}
+	if got := countKey(req.GetResourceSpans()[0].GetScopeSpans()[0].GetSpans()[0], "graphene.run"); got != 1 {
+		t.Fatal("a batch within the budget lost its correlation")
+	}
+
+	var many []*commonpb.KeyValue
+	for i := range 1000 {
+		many = append(many, strKV("graphene.label.k"+strconv.Itoa(i), "v"))
+	}
+	rs := batch(1, append(many, strKV("graphene.run", "r-1"))...)
+	if _, err := o.Export(ctx, &coltracepb.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{rs}}); err != nil {
+		t.Fatal(err)
+	}
+	span := rs.GetScopeSpans()[0].GetSpans()[0]
+	if n := len(span.GetAttributes()); n > maxSpanLabels+len(spanCorrelation) || countKey(span, "graphene.run") != 1 {
+		t.Fatalf("a span carries %d attributes, the run %d times", n, countKey(span, "graphene.run"))
 	}
 }
 
