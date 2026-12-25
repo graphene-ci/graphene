@@ -142,3 +142,78 @@ func TestStandLifetime(t *testing.T) {
 		})
 	}
 }
+
+func TestNextCheck(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *time.Time { v := now.Add(d); return &v }
+	for _, c := range []struct {
+		name string
+		st   State
+		want time.Duration
+	}{
+		{name: "nothing is ever due", st: State{Holdings: map[string]Holding{"artifact/a": {}}}, want: maxSleep},
+		{name: "far deadlines", st: State{Holdings: map[string]Holding{"artifact/a": {KeepUntil: at(48 * time.Hour)}}}, want: maxSleep},
+		{name: "the nearest of several", st: State{Holdings: map[string]Holding{"artifact/a": {KeepUntil: at(20 * time.Minute)}, "artifact/b": {KeepUntil: at(5 * time.Minute)}, "artifact/c": {}}}, want: 5 * time.Minute},
+		{name: "overdue", st: State{Holdings: map[string]Holding{"artifact/a": {KeepUntil: at(-time.Hour)}, "artifact/b": {KeepUntil: at(time.Minute)}}}},
+		{name: "its own ttl", st: State{ExpiresAt: at(10 * time.Minute)}, want: 10 * time.Minute},
+		{name: "idle out", st: State{IdleTimeout: time.Hour, LastActive: now.Add(-50 * time.Minute)}, want: 10 * time.Minute},
+		{name: "leased", st: State{Lease: &Lease{Run: "r"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			if got := nextCheck(&c.st, now); got != c.want {
+				t.Fatalf("sleeps %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+func BenchmarkNextCheck(b *testing.B) {
+	now := time.Now()
+	st := State{Holdings: map[string]Holding{}}
+	for i := range 1300 {
+		deadline := now.Add(time.Duration(i+1) * time.Hour)
+		st.Holdings[fmt.Sprintf("artifact/%d", i)] = Holding{KeepUntil: &deadline}
+	}
+	for b.Loop() {
+		nextCheck(&st, now)
+	}
+}
+
+// A stand sleeps between deadlines, and on each takes down exactly what is
+// due, every holding once and in a fixed order.
+func TestAStandSleepsUntilItsDeadlines(t *testing.T) {
+	t.Parallel()
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	if err := New(30 * time.Second).Register(env); err != nil {
+		t.Fatal(err)
+	}
+	var removed []string
+	env.RegisterActivityWithOptions(func(_ context.Context, held string) error { removed = append(removed, held); return nil }, activity.RegisterOptions{Name: CascadeActivity})
+	env.RegisterActivityWithOptions(func(context.Context, string) (bool, error) { return false, nil }, activity.RegisterOptions{Name: RunActiveActivity})
+	timers := 0
+	env.SetOnTimerScheduledListener(func(string, time.Duration) { timers++ })
+	const due = 40
+	for i := range due {
+		update(t, env, "accept", AcceptCmd{Ref: ref.OwnerRef(fmt.Sprintf("artifact/due-%02d", due-1-i)), Keep: 24*time.Hour - time.Duration(i)*time.Millisecond, From: "run/r"}, time.Duration(i+1)*time.Millisecond)
+	}
+	update(t, env, "accept", AcceptCmd{Ref: "artifact/later", Keep: 240 * time.Hour}, time.Second)
+	env.RegisterDelayedCallback(env.CancelWorkflow, 48*time.Hour)
+	env.ExecuteWorkflow(string(Kind), map[string]any{"spec": Spec{}})
+	if len(removed) != due {
+		t.Fatalf("%d removals, want %d", len(removed), due)
+	}
+	for i, held := range removed {
+		if want := fmt.Sprintf("artifact/due-%02d", i); held != want {
+			t.Fatalf("removal %d is of %s, want %s", i, held, want)
+		}
+	}
+	// Two days at the 30-second tick would be 5760 waits; every accepted
+	// holding starts one, and then it is one an hour.
+	if timers > due+2*24+10 {
+		t.Fatalf("%d timers in two days", timers)
+	}
+	t.Logf("%d timers in two days", timers)
+}

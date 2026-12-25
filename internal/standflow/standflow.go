@@ -283,7 +283,37 @@ type CommandRes struct {
 	Count int `json:"count"`
 }
 
-// New builds the stand definition. tick is how often expiry is checked.
+// maxSleep bounds a stand's wait however far its next deadline is.
+const maxSleep = time.Hour
+
+// nextCheck is how long a stand may sleep: until the first deadline among
+// its holdings, its TTL and its idle timeout. Zero means the ordinary
+// tick: something is due already — a holding waits for its run, or its
+// removal failed — or a lease may end with its run at any moment. A stand
+// holds hundreds of records for weeks, and one that looked at them every
+// tick wrote thousands of events a day to learn that nothing was due.
+func nextCheck(st *State, now time.Time) time.Duration {
+	if st.Lease != nil {
+		return 0
+	}
+	sleep := maxSleep
+	until := func(deadline time.Time) { sleep = max(0, min(sleep, deadline.Sub(now))) }
+	for _, h := range st.Holdings {
+		if h.KeepUntil != nil {
+			until(*h.KeepUntil)
+		}
+	}
+	if st.ExpiresAt != nil {
+		until(*st.ExpiresAt)
+	}
+	if st.IdleTimeout > 0 {
+		until(st.LastActive.Add(st.IdleTimeout))
+	}
+	return sleep
+}
+
+// New builds the stand definition. tick is the shortest wait between two
+// looks at what is due.
 func New(tick time.Duration) *entdefine.Definition[Spec, State] {
 	def := entdefine.New[Spec, State](Kind,
 		entdefine.WithSearchAttributes[Spec, State](true),
@@ -307,6 +337,9 @@ func New(tick time.Duration) *entdefine.Definition[Spec, State] {
 			return st, nil
 		}),
 		entdefine.WithReconcileEvery[Spec, State](tick, expireTick),
+		entdefine.WithReconcileIn[Spec, State](func(ctx workflow.Context, ec *entdefine.Ctx[Spec, State]) time.Duration {
+			return nextCheck(ec.State(), workflow.Now(ctx))
+		}),
 		// Deleting the stand releases everything it still holds.
 		entdefine.WithFinalize[Spec, State](func(ctx workflow.Context, st *State) error {
 			for _, held := range holdings(st) {
@@ -448,10 +481,14 @@ func New(tick time.Duration) *entdefine.Definition[Spec, State] {
 // holdings lists what the stand holds, in a fixed order. Workflow code is
 // replayed from its history, and a map in Go is walked in a random order:
 // a pass that took several holdings down issued their activities in the
-// order of that one run's map, which no replay could produce again. On
-// the next replay from the start — a worker restart is enough — the
-// record failed every workflow task for good, and with it every teardown
-// that waited on the record. Every walk of the holdings that issues
+// order of that one run's map, which no replay could produce again. A
+// replay — a worker restart is enough — then went one of two ways. Where
+// the KINDS of the commands differed, the record failed every workflow
+// task for good, and with it every teardown that waited on it. Where they
+// matched it was worse: Temporal does not compare a command's arguments,
+// so a finished removal of one holding was taken for the removal of
+// another, which left the list and stayed alive (29 records on
+// production, 8 December). Every walk of the holdings that issues
 // commands goes through here.
 func holdings(st *State) []string {
 	return slices.Sorted(maps.Keys(st.Holdings))
