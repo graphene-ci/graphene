@@ -8,26 +8,9 @@ import (
 	"connectrpc.com/connect"
 	"github.com/stretchr/testify/require"
 
-	"github.com/graphene-ci/graphene/internal/telemetry"
 	managementv1 "github.com/graphene-ci/graphene/pkg/proto/management/v1"
+	"github.com/graphene-ci/graphene/pkg/telemetry"
 )
-
-// A page token names a position exactly and survives the trip.
-func TestLogCursorTokenRoundTrip(t *testing.T) {
-	at := time.Date(2026, 9, 25, 8, 0, 0, 123456789, time.UTC)
-	tok := encodeCursor(telemetry.LogCursor{Time: at, Skip: 3})
-	require.NotEmpty(t, tok)
-	back, err := decodeCursor(tok)
-	require.NoError(t, err)
-	require.True(t, back.Time.Equal(at))
-	require.Equal(t, 3, back.Skip)
-	require.Empty(t, encodeCursor(telemetry.LogCursor{}), "no cursor, no token")
-	for _, bad := range []string{"zzz", "MTIz", encodeCursor(telemetry.LogCursor{Time: at, Skip: 1})[1:]} {
-		if _, err := decodeCursor(bad); err == nil {
-			t.Errorf("token %q was accepted", bad)
-		}
-	}
-}
 
 // The wire selection becomes a backend query: filters mapped to the
 // attributes the door stamps, the order and limit checked at the door.

@@ -1,9 +1,11 @@
-package telemetry
+package live
 
 import (
 	"testing"
 
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+
+	"github.com/graphene-ci/graphene/pkg/telemetry"
 )
 
 func env(ns, entity string) Envelope {
@@ -15,7 +17,7 @@ func env(ns, entity string) Envelope {
 // A subscription sees exactly its subject, in its namespace.
 func TestHubRouting(t *testing.T) {
 	h := NewHub()
-	sub := h.Subscribe(Selector{Namespace: "default", Attribute: "graphene.entity", Value: "docker/db"}, "log")
+	sub := h.Subscribe(telemetry.Selector{Namespace: "default", Attribute: "graphene.entity", Value: "docker/db"}, "log")
 	defer sub.Close()
 	h.Publish(env("default", "docker/db"))
 	h.Publish(env("default", "docker/other"))
@@ -29,7 +31,7 @@ func TestHubRouting(t *testing.T) {
 // itself keeps flowing.
 func TestHubShedsOldest(t *testing.T) {
 	h := NewHub()
-	sub := h.Subscribe(Selector{Namespace: "n", Attribute: "graphene.entity", Value: "x"})
+	sub := h.Subscribe(telemetry.Selector{Namespace: "n", Attribute: "graphene.entity", Value: "x"})
 	defer sub.Close()
 	for range subBuffer + 5 {
 		h.Publish(env("n", "x"))
@@ -48,7 +50,7 @@ func TestHubShedsOldest(t *testing.T) {
 // Close detaches: publishing after close must not panic or deliver.
 func TestHubClose(t *testing.T) {
 	h := NewHub()
-	sub := h.Subscribe(Selector{Namespace: "n", Attribute: "graphene.entity", Value: "x"})
+	sub := h.Subscribe(telemetry.Selector{Namespace: "n", Attribute: "graphene.entity", Value: "x"})
 	sub.Close()
 	sub.Close() // idempotent
 	h.Publish(env("n", "x"))

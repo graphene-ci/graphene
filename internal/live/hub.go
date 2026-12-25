@@ -1,4 +1,4 @@
-package telemetry
+package live
 
 // The hub is the LIVE half of dimensions 3-5. The door is already the
 // collector — every signal of every worker passes through it — so the
@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
+
+	"github.com/graphene-ci/graphene/pkg/telemetry"
 )
 
 // Envelope is one routed telemetry unit: the records of ONE subject
@@ -40,7 +42,7 @@ type Envelope struct {
 
 // Matches reports whether the envelope answers the selector — the
 // SAME address language the Victoria drivers query by.
-func (e Envelope) Matches(sel Selector) bool {
+func (e Envelope) Matches(sel telemetry.Selector) bool {
 	if sel.Namespace != "" && e.Namespace != sel.Namespace {
 		return false
 	}
@@ -59,7 +61,7 @@ const subBuffer = 256
 type Subscription struct {
 	hub     *Hub
 	id      int
-	sel     Selector
+	sel     telemetry.Selector
 	types   map[string]bool
 	ch      chan Envelope
 	dropped atomic.Int64
@@ -105,7 +107,7 @@ func NewHub() *Hub { return &Hub{subs: map[int]*Subscription{}} }
 
 // Subscribe attaches a listener for the selector; types narrows to
 // signal types ("log", "metric", "span"), empty takes all.
-func (h *Hub) Subscribe(sel Selector, types ...string) *Subscription {
+func (h *Hub) Subscribe(sel telemetry.Selector, types ...string) *Subscription {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	sub := &Subscription{hub: h, id: h.next, sel: sel, ch: make(chan Envelope, subBuffer)}

@@ -348,7 +348,7 @@ func severityFilter(names []string) string {
 	return "(" + strings.Join(alts, " OR ") + ")"
 }
 
-// severityBand is the severity_number range severityName folds into one
+// severityBand is the severity_number range SeverityName folds into one
 // name — the filter's side of the same table.
 func severityBand(name string) (string, bool) {
 	switch name {
@@ -375,12 +375,12 @@ func severityFromNumber(n string) string {
 	if err != nil {
 		return ""
 	}
-	return severityName(v)
+	return SeverityName(v)
 }
 
-// severityName folds an OTel severity number into the name of its band;
+// SeverityName folds an OTel severity number into the name of its band;
 // zero — unspecified — has none.
-func severityName(v int) string {
+func SeverityName(v int) string {
 	switch {
 	case v <= 0:
 		return ""

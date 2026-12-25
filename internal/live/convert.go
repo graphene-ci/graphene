@@ -1,4 +1,4 @@
-package telemetry
+package live
 
 // Logs are the one signal we render into our own wire message even
 // when live: a log line converts from OTLP without loss (time,
@@ -17,15 +17,17 @@ import (
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+
+	"github.com/graphene-ci/graphene/pkg/telemetry"
 )
 
 // LogRecordsFrom renders a routed log envelope's records.
-func LogRecordsFrom(env Envelope) []LogRecord {
+func LogRecordsFrom(env Envelope) []telemetry.LogRecord {
 	req, ok := env.Payload.(*collogspb.ExportLogsServiceRequest)
 	if !ok {
 		return nil
 	}
-	var out []LogRecord
+	var out []telemetry.LogRecord
 	for _, rl := range req.GetResourceLogs() {
 		resAttrs := rl.GetResource().GetAttributes()
 		for _, sl := range rl.GetScopeLogs() {
@@ -51,7 +53,7 @@ func LogRecordsFrom(env Envelope) []LogRecord {
 				if sid := rec.GetSpanId(); len(sid) > 0 {
 					attrs["span_id"] = hex.EncodeToString(sid)
 				}
-				out = append(out, LogRecord{
+				out = append(out, telemetry.LogRecord{
 					Time:       time.Unix(0, int64(ts)), //nolint:gosec // otel nanos
 					Severity:   severityOf(rec),
 					Body:       renderValue(rec.GetBody()),
@@ -69,7 +71,7 @@ func severityOf(rec *logspb.LogRecord) string {
 	if s := rec.GetSeverityText(); s != "" {
 		return strings.ToUpper(s)
 	}
-	return severityName(int(rec.GetSeverityNumber()))
+	return telemetry.SeverityName(int(rec.GetSeverityNumber()))
 }
 
 // renderValue renders an OTLP AnyValue the way a log reader wants it.

@@ -46,6 +46,7 @@ import (
 	"github.com/graphene-ci/graphene/internal/httpapi"
 	"github.com/graphene-ci/graphene/internal/infrastructure/blob"
 	"github.com/graphene-ci/graphene/internal/infrastructure/s3"
+	"github.com/graphene-ci/graphene/internal/live"
 	"github.com/graphene-ci/graphene/internal/logging"
 	"github.com/graphene-ci/graphene/internal/managed"
 	"github.com/graphene-ci/graphene/internal/materialize"
@@ -55,10 +56,10 @@ import (
 	"github.com/graphene-ci/graphene/internal/runtimes"
 	"github.com/graphene-ci/graphene/internal/secrets"
 	"github.com/graphene-ci/graphene/internal/services"
-	"github.com/graphene-ci/graphene/internal/telemetry"
 	"github.com/graphene-ci/graphene/internal/temporalclient"
 	"github.com/graphene-ci/graphene/internal/temporalproxy"
 	"github.com/graphene-ci/graphene/internal/worker"
+	"github.com/graphene-ci/graphene/pkg/telemetry"
 	"github.com/graphene-ci/pipeline/pkg/id"
 	"github.com/graphene-ci/pipeline/pkg/obs"
 	workerplanev1 "github.com/graphene-ci/pipeline/pkg/proto/workerplane/v1"
@@ -149,7 +150,7 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 	// managed runner tails run containers into it.
 	// The live hub: the collector fans every accepted signal out to
 	// follow streams, so a tail is a push and never a poll.
-	hub := telemetry.NewHub()
+	hub := live.NewHub()
 	otlp := &services.OTLP{
 		Traces:  cfg.OtelTraces,
 		Logs:    cfg.OtelLogs,

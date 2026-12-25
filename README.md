@@ -128,7 +128,7 @@ a history with `GRAPHENE_DUMP_PIPELINE_HISTORY=<file>`.
 agent and a pipeline as separate processes). Two more checks need a
 docker daemon and are opt-in: `GRAPHENE_TELEMETRY_IT=1` runs the scoped
 query surface against real VictoriaLogs and VictoriaMetrics containers
-(`internal/telemetry`); `GRAPHENE_DOCKER_IT=1` in `library/docker` runs
+(`pkg/telemetry`); `GRAPHENE_DOCKER_IT=1` in `library/docker` runs
 containers against the daemon.
 
 The full dev contour comes up with `make compose-up` and down with

@@ -27,10 +27,11 @@ import (
 
 	"github.com/graphene-ci/graphene/internal/auth"
 	"github.com/graphene-ci/graphene/internal/authz"
+	"github.com/graphene-ci/graphene/internal/live"
 	"github.com/graphene-ci/graphene/internal/nsbundle"
 	"github.com/graphene-ci/graphene/internal/selector"
-	"github.com/graphene-ci/graphene/internal/telemetry"
 	managementv1 "github.com/graphene-ci/graphene/pkg/proto/management/v1"
+	"github.com/graphene-ci/graphene/pkg/telemetry"
 )
 
 // Observe serves the five dimensions of any entity. State and Events
@@ -47,7 +48,7 @@ type Observe struct {
 	TracesBackend  telemetry.Traces
 	// Hub is the LIVE half: follow streams are pushed from the
 	// collector, never polled from a backend.
-	Hub *telemetry.Hub
+	Hub *live.Hub
 	Log *xlog.Logger
 }
 
@@ -242,8 +243,8 @@ func logQueryOf(req *managementv1.LogsRequest) (telemetry.LogQuery, error) {
 	default:
 		return q, status.Errorf(codes.InvalidArgument, "order %q: want asc or desc", req.GetOrder())
 	}
-	if q.Limit > telemetry.MaxLogLimit {
-		return q, status.Errorf(codes.InvalidArgument, "limit %d is above %d", q.Limit, telemetry.MaxLogLimit)
+	if err := q.Validate(); err != nil {
+		return q, status.Error(codes.InvalidArgument, err.Error())
 	}
 	for attr, value := range map[string]string{
 		"stream": req.GetStream(), "graphene.agent": req.GetAgent(), "graphene.entity": req.GetEntity(),
@@ -252,13 +253,11 @@ func logQueryOf(req *managementv1.LogsRequest) (telemetry.LogQuery, error) {
 			q.Attributes[attr] = value
 		}
 	}
-	if tok := req.GetPageToken(); tok != "" {
-		cursor, err := decodeCursor(tok)
-		if err != nil {
-			return q, status.Error(codes.InvalidArgument, "page token: "+err.Error())
-		}
-		q.Cursor = cursor
+	cursor, err := telemetry.ParseLogCursor(req.GetPageToken())
+	if err != nil {
+		return q, status.Error(codes.InvalidArgument, err.Error())
 	}
+	q.Cursor = cursor
 	return q, nil
 }
 
@@ -276,28 +275,6 @@ func followable(follow bool, q telemetry.LogQuery) error {
 		return errors.New("follow takes the selection's fields (severities, stream, agent, entity, text) but no query: live records cannot be filtered in the backend's language")
 	}
 	return nil
-}
-
-// The page token is the cursor, base64 of "<unix nanos>:<skip>".
-func encodeCursor(c telemetry.LogCursor) string {
-	if c.IsZero() {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(c.Time.UnixNano(), 10) + ":" + strconv.Itoa(c.Skip)))
-}
-
-func decodeCursor(tok string) (telemetry.LogCursor, error) {
-	raw, err := base64.RawURLEncoding.DecodeString(tok)
-	if err != nil {
-		return telemetry.LogCursor{}, err
-	}
-	at, skip, ok := strings.Cut(string(raw), ":")
-	nanos, err1 := strconv.ParseInt(at, 10, 64)
-	n, err2 := strconv.Atoi(skip)
-	if !ok || err1 != nil || err2 != nil || n < 0 {
-		return telemetry.LogCursor{}, errors.New("not a page token of this door")
-	}
-	return telemetry.LogCursor{Time: time.Unix(0, nanos), Skip: n}, nil
 }
 
 // Logs streams dimension 3: the selection's history first — one page,
@@ -335,7 +312,7 @@ func (o *Observe) Logs(ctx context.Context, creq *connect.Request[managementv1.L
 	if err := followable(req.GetFollow(), q); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	var sub *telemetry.Subscription
+	var sub *live.Subscription
 	if req.GetFollow() && o.Hub != nil {
 		sub = o.Hub.Subscribe(sel, "log")
 		defer sub.Close()
@@ -358,7 +335,7 @@ func (o *Observe) Logs(ctx context.Context, creq *connect.Request[managementv1.L
 		}
 		closing := &managementv1.LogPage{Returned: int32(len(page.Records)), Truncated: page.Truncated} //nolint:gosec // bounded by the limit
 		if page.Truncated {
-			closing.NextPageToken = encodeCursor(page.Next)
+			closing.NextPageToken = page.Next.Token()
 		}
 		if err := stream.Send(&managementv1.LogChunk{Chunk: &managementv1.LogChunk_Page{Page: closing}}); err != nil {
 			return err
@@ -382,7 +359,7 @@ func (o *Observe) Logs(ctx context.Context, creq *connect.Request[managementv1.L
 					return err
 				}
 			}
-			for _, rec := range telemetry.LogRecordsFrom(env) {
+			for _, rec := range live.LogRecordsFrom(env) {
 				// The seam: history already carried everything up to
 				// `last`; the buffer may hold the same lines again. And the
 				// selection holds for the present as it held for the past.
@@ -444,18 +421,16 @@ func sendLog(stream *connect.ServerStream[managementv1.LogChunk], rec telemetry.
 	}}})
 }
 
-// metricsQueryOf reads the window and resolution off the wire: end now,
-// start an hour before, unless said otherwise.
+// metricsQueryOf reads the window and resolution off the wire.
 func metricsQueryOf(req *managementv1.MetricsRequest) telemetry.MetricsQuery {
-	q := telemetry.MetricsQuery{End: time.Now(), Step: time.Duration(req.GetStepSeconds()) * time.Second}
+	q := telemetry.MetricsQuery{Step: time.Duration(req.GetStepSeconds()) * time.Second}
 	if req.GetEndUnixNano() > 0 {
 		q.End = time.Unix(0, req.GetEndUnixNano())
 	}
-	q.Start = q.End.Add(-time.Hour)
 	if req.GetStartUnixNano() > 0 {
 		q.Start = time.Unix(0, req.GetStartUnixNano())
 	}
-	return q
+	return q.WithWindow(time.Now())
 }
 
 // Metrics streams dimension 4: one snapshot chunk — the backend's own
@@ -481,7 +456,7 @@ func (o *Observe) Metrics(ctx context.Context, creq *connect.Request[managementv
 		return stream.Send(&managementv1.MetricsChunk{Chunk: &managementv1.MetricsChunk_Snapshot{Snapshot: snapshot}})
 	}
 	q.Expr = req.GetQuery()
-	var sub *telemetry.Subscription
+	var sub *live.Subscription
 	if req.GetFollow() && o.Hub != nil {
 		sub = o.Hub.Subscribe(sel, "metric")
 		defer sub.Close()
@@ -528,7 +503,7 @@ func (o *Observe) Trace(ctx context.Context, creq *connect.Request[managementv1.
 		}
 		return stream.Send(&managementv1.TraceChunk{Chunk: &managementv1.TraceChunk_Snapshot{Snapshot: snapshot}})
 	}
-	var sub *telemetry.Subscription
+	var sub *live.Subscription
 	if req.GetFollow() && o.Hub != nil {
 		sub = o.Hub.Subscribe(sel, "span")
 		defer sub.Close()
@@ -555,7 +530,7 @@ func (o *Observe) Trace(ctx context.Context, creq *connect.Request[managementv1.
 		})
 }
 
-func followOtlp(ctx context.Context, sub *telemetry.Subscription, send func([]byte) error, sendDropped func(int64) error) error {
+func followOtlp(ctx context.Context, sub *live.Subscription, send func([]byte) error, sendDropped func(int64) error) error {
 	if sub == nil {
 		return nil
 	}

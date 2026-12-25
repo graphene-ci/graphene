@@ -5,16 +5,26 @@
 // against any conforming backend; logs have no de-facto standard, so
 // that one access is isolated behind the Logs interface (LogsQL driver
 // today).
+//
+// The package is importable: whoever keeps a store of the same rows — an
+// archive of finished runs — reads it with the very scoping, fencing and
+// paging the door reads the live one with. A scoped read (Query, Facets,
+// Series, Search) stays inside its Selector whatever the caller's own
+// expression says. The Raw* reads carry no scope at all: they are for an
+// administrator, never for a tenant's query. Who may read which ref is
+// the importer's to decide, before it builds a Selector.
 package telemetry
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -103,6 +113,14 @@ type LogQuery struct {
 	Text string
 }
 
+// Validate refuses a page larger than one answer may be.
+func (q LogQuery) Validate() error {
+	if q.Limit > MaxLogLimit {
+		return &ClientError{Msg: fmt.Sprintf("limit %d is above %d", q.Limit, MaxLogLimit)}
+	}
+	return nil
+}
+
 // Admits tells whether a record that arrived LIVE belongs to this
 // selection: the same severities, attributes, text and upper bound the
 // backend applied to the history. Filter — the backend's language — has
@@ -136,6 +154,33 @@ type LogCursor struct {
 
 // IsZero reports an unset cursor.
 func (c LogCursor) IsZero() bool { return c.Time.IsZero() }
+
+// Token is the cursor as an opaque page token: base64 of
+// "<unix nanos>:<skip>"; empty for an unset cursor.
+func (c LogCursor) Token() string {
+	if c.IsZero() {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(c.Time.UnixNano(), 10) + ":" + strconv.Itoa(c.Skip)))
+}
+
+// ParseLogCursor reads a page token back; an empty one is the unset cursor.
+func ParseLogCursor(token string) (LogCursor, error) {
+	if token == "" {
+		return LogCursor{}, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return LogCursor{}, &ClientError{Msg: "page token: " + err.Error()}
+	}
+	at, skip, ok := strings.Cut(string(raw), ":")
+	nanos, err1 := strconv.ParseInt(at, 10, 64)
+	n, err2 := strconv.Atoi(skip)
+	if !ok || err1 != nil || err2 != nil || n < 0 {
+		return LogCursor{}, &ClientError{Msg: "page token: not one this reader gave"}
+	}
+	return LogCursor{Time: time.Unix(0, nanos), Skip: n}, nil
+}
 
 // LogPage is one page of a selection.
 type LogPage struct {
@@ -171,6 +216,8 @@ const (
 	// ceiling for query_range.
 	MaxMetricPoints = 11000
 	MinMetricStep   = time.Second
+	// DefaultMetricsWindow is how far back a read without a start goes.
+	DefaultMetricsWindow = time.Hour
 	// defaultStepFloor is the coarsest default: range/200 but never finer.
 	defaultStepFloor = 15 * time.Second
 )
@@ -184,6 +231,18 @@ type MetricsQuery struct {
 	// least 15s).
 	Step time.Duration
 	Expr string
+}
+
+// WithWindow fills the bounds the caller left unset: the end is now, the
+// start DefaultMetricsWindow before the end.
+func (q MetricsQuery) WithWindow(now time.Time) MetricsQuery {
+	if q.End.IsZero() {
+		q.End = now
+	}
+	if q.Start.IsZero() {
+		q.Start = q.End.Add(-DefaultMetricsWindow)
+	}
+	return q
 }
 
 // StepOrDefault is the step a query runs with.

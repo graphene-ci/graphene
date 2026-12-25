@@ -1,4 +1,4 @@
-package telemetry
+package live
 
 // The knife between the collector and the hub: an OTLP export batch
 // carries records of MANY subjects (the correlation attributes live on

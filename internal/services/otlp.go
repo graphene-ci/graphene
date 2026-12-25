@@ -23,7 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/graphene-ci/graphene/internal/auth"
-	"github.com/graphene-ci/graphene/internal/telemetry"
+	"github.com/graphene-ci/graphene/internal/live"
 )
 
 // OTLP is the telemetry half of the door: workers and agents export
@@ -43,7 +43,7 @@ type OTLP struct {
 	// forward to storage and the live fan-out are independent halves —
 	// a dead backend does not kill live tails, a slow tail does not
 	// block the forward.
-	Hub *telemetry.Hub
+	Hub *live.Hub
 
 	// Per-signal OTLP/HTTP ingest URLs (e.g. the Victoria stack:
 	// http://victoriatraces:10428/insert/opentelemetry/v1/traces).
@@ -216,11 +216,11 @@ func (o *OTLP) ForwardLogs(ctx context.Context, namespace string, req *collogspb
 		stampLogs(rl, namespace)
 	}
 	o.forward(ctx, "logs", o.Logs, req)
-	o.publish(telemetry.RouteLogs(namespace, req))
+	o.publish(live.RouteLogs(namespace, req))
 }
 
 // publish hands envelopes to the live hub, if one is wired.
-func (o *OTLP) publish(envs []telemetry.Envelope) {
+func (o *OTLP) publish(envs []live.Envelope) {
 	if o.Hub == nil {
 		return
 	}
@@ -239,7 +239,7 @@ func (o *OTLP) Export(ctx context.Context, req *coltracepb.ExportTraceServiceReq
 		stampSpans(rs, namespace)
 	}
 	o.forward(ctx, "traces", o.Traces, req)
-	o.publish(telemetry.RouteSpans(namespace, req))
+	o.publish(live.RouteSpans(namespace, req))
 	return &coltracepb.ExportTraceServiceResponse{}, nil
 }
 
@@ -259,7 +259,7 @@ func (o otlpLogs) Export(ctx context.Context, req *collogspb.ExportLogsServiceRe
 		stampLogs(rl, namespace)
 	}
 	o.forward(ctx, "logs", o.Logs, req)
-	o.publish(telemetry.RouteLogs(namespace, req))
+	o.publish(live.RouteLogs(namespace, req))
 	return &collogspb.ExportLogsServiceResponse{}, nil
 }
 
@@ -277,7 +277,7 @@ func (o otlpMetrics) Export(ctx context.Context, req *colmetricspb.ExportMetrics
 		stampMetrics(rm, namespace)
 	}
 	o.forward(ctx, "metrics", o.Metrics, req)
-	o.publish(telemetry.RouteMetrics(namespace, req))
+	o.publish(live.RouteMetrics(namespace, req))
 	return &colmetricspb.ExportMetricsServiceResponse{}, nil
 }
 

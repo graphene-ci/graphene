@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -154,30 +153,11 @@ func TestLogsFacetsCountValuesInsideTheScope(t *testing.T) {
 	}
 }
 
-// Live records are named as the history is: the text when given, the
-// number's band when not, nothing for unspecified.
-func TestLiveSeverityFollowsTheReader(t *testing.T) {
-	cases := map[string]struct {
-		text string
-		num  logspb.SeverityNumber
-		want string
-	}{
-		"text wins, one case": {"warning", logspb.SeverityNumber_SEVERITY_NUMBER_ERROR, "WARNING"},
-		"number only error":   {"", logspb.SeverityNumber_SEVERITY_NUMBER_ERROR, "ERROR"},
-		"number only 20":      {"", logspb.SeverityNumber_SEVERITY_NUMBER_ERROR4, "ERROR"},
-		"number only fatal":   {"", logspb.SeverityNumber_SEVERITY_NUMBER_FATAL, "FATAL"},
-		"number only debug":   {"", logspb.SeverityNumber_SEVERITY_NUMBER_DEBUG, "DEBUG"},
-		"unspecified":         {"", logspb.SeverityNumber_SEVERITY_NUMBER_UNSPECIFIED, ""},
-	}
-	for name, c := range cases {
-		if got := severityOf(&logspb.LogRecord{SeverityText: c.text, SeverityNumber: c.num}); got != c.want {
-			t.Errorf("%s: %q, want %q", name, got, c.want)
-		}
-	}
-	// The filter's bands and the reader's names are one table.
+// The filter's bands and the reader's names are one table.
+func TestSeverityNameBands(t *testing.T) {
 	for n, want := range map[int]string{1: "TRACE", 4: "TRACE", 5: "DEBUG", 8: "DEBUG", 9: "INFO", 12: "INFO", 13: "WARN", 16: "WARN", 17: "ERROR", 20: "ERROR", 21: "FATAL", 24: "FATAL", 0: "", -1: ""} {
-		if got := severityName(n); got != want {
-			t.Errorf("severityName(%d) = %q, want %q", n, got, want)
+		if got := SeverityName(n); got != want {
+			t.Errorf("SeverityName(%d) = %q, want %q", n, got, want)
 		}
 	}
 }
