@@ -51,7 +51,22 @@ func (o *ArtifactOps) Stat(ctx context.Context, _ id.ArtifactId, blobRef ref.Blo
 	return true, nil
 }
 
-// Delete removes the bytes; not-found is not an error.
+// Delete removes the record's bytes; not-found is not an error. Bytes at a
+// location other records may share are only marked as released: the blob
+// janitor removes them once no record points there.
 func (o *ArtifactOps) Delete(ctx context.Context, _ id.ArtifactId, blobRef ref.BlobRef) error {
+	if blob.Exclusive(blobRef.Location) {
+		return o.store.Delete(ctx, o.namespace, blobRef.Location)
+	}
+	_, err := o.store.Put(ctx, o.namespace, blob.ReleasedMark(blobRef.Location), strings.NewReader(""))
+	return err
+}
+
+// Discard removes an upload no record took. Bytes that are not provably
+// this upload's own are left alone.
+func (o *ArtifactOps) Discard(ctx context.Context, blobRef ref.BlobRef) error {
+	if !blob.Exclusive(blobRef.Location) {
+		return nil
+	}
 	return o.store.Delete(ctx, o.namespace, blobRef.Location)
 }

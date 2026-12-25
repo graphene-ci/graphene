@@ -1181,11 +1181,26 @@ func (s *Worker) attachAgent(ctx context.Context, agentId id.AgentId, needs []wi
 
 // artifactBytes is what an artifact IS on the wire: its blob and type.
 // The owner and the labels are the record's circumstances, not its content.
+// Neither is the location: every upload has its own, and the same content
+// uploaded again is the same artifact.
 func artifactBytes(spec pipeline.ArtifactSpec) any {
 	return struct {
-		Blob      ref.BlobRef `json:"blob"`
-		MediaType string      `json:"mediaType,omitempty"`
-	}{spec.Blob, spec.MediaType}
+		Digest    string `json:"digest"`
+		MediaType string `json:"mediaType,omitempty"`
+	}{spec.Blob.Digest, spec.MediaType}
+}
+
+// discardUpload removes the bytes this declaration brought when the record
+// keeps others: the same content at the location of an earlier upload.
+// Nobody else can know this location. Best effort: a failure leaves a
+// spare copy.
+func (s *Worker) discardUpload(ctx context.Context, uploaded, kept ref.BlobRef) {
+	if s.deps.ArtifactOps == nil || uploaded.Location == kept.Location {
+		return
+	}
+	if err := s.deps.ArtifactOps.Discard(ctx, uploaded); err != nil {
+		s.deps.Log.Warn("a spare upload stayed", xlog.String("location", uploaded.Location), xlog.Err(err))
+	}
 }
 
 // attachArtifact recognizes an EXISTING artifact.
@@ -1545,6 +1560,7 @@ func (s *Worker) declareArtifact(ctx context.Context, artifactId id.ArtifactId, 
 	if existing, err := artifacts.Describe(ctx, rid); err == nil &&
 		(existing.Phase == entity.PhaseReady || existing.Phase == entity.PhaseCreating) {
 		if err := pipeline.CheckRedeclare("artifact", string(artifactId), artifactBytes(existing.Spec), artifactBytes(spec)); err != nil {
+			s.discardUpload(ctx, spec.Blob, existing.Spec.Blob)
 			return pipeline.ArtifactState{}, err
 		}
 	}
@@ -1558,6 +1574,7 @@ func (s *Worker) declareArtifact(ctx context.Context, artifactId id.ArtifactId, 
 		}
 		switch out.Phase {
 		case entity.PhaseReady:
+			s.discardUpload(ctx, spec.Blob, out.State.Blob)
 			return out.State.ArtifactState, nil
 		case entity.PhaseCreateFailed:
 			return pipeline.ArtifactState{}, fmt.Errorf("artifact %s failed verification", artifactId)
@@ -2166,34 +2183,44 @@ func (s *Worker) takeArtifactBytes(ctx context.Context, workflowId, runId string
 	if !ok || s.deps.ArtifactOps == nil {
 		return
 	}
+	kept, err := s.artifactBlob(ctx, workflowId, runId)
+	if err != nil {
+		s.deps.Log.Warn("a buried artifact's bytes were not found to remove", xlog.String("record", workflowId), xlog.Err(err))
+		return
+	}
+	if err := s.deps.ArtifactOps.Delete(ctx, id.ArtifactId(name), kept); err != nil {
+		s.deps.Log.Error("a buried artifact's bytes stayed", xlog.String("record", workflowId), xlog.Err(err))
+	}
+}
+
+// artifactBlob reads where an artifact record keeps its bytes off the
+// first event of its history: that needs no worker, so a record that
+// cannot answer tells it too.
+func (s *Worker) artifactBlob(ctx context.Context, workflowId, runId string) (ref.BlobRef, error) {
+	it := s.deps.Client.GetWorkflowHistory(ctx, workflowId, runId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	if !it.HasNext() {
+		return ref.BlobRef{}, fmt.Errorf("%s has no history", workflowId)
+	}
+	ev, err := it.Next()
+	if err != nil {
+		return ref.BlobRef{}, fmt.Errorf("history of %s: %w", workflowId, err)
+	}
 	var input struct {
 		Spec struct {
 			Blob ref.BlobRef `json:"blob"`
 		} `json:"spec"`
 	}
-	it := s.deps.Client.GetWorkflowHistory(ctx, workflowId, runId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-	var location string
-	for it.HasNext() {
-		ev, err := it.Next()
-		if err != nil {
-			break
-		}
-		if ev.GetEventType() != enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
-			continue
-		}
-		payloads := ev.GetWorkflowExecutionStartedEventAttributes().GetInput().GetPayloads()
-		if len(payloads) == 1 && converter.GetDefaultDataConverter().FromPayload(payloads[0], &input) == nil {
-			location = input.Spec.Blob.Location
-		}
-		break
+	payloads := ev.GetWorkflowExecutionStartedEventAttributes().GetInput().GetPayloads()
+	if len(payloads) != 1 {
+		return ref.BlobRef{}, fmt.Errorf("%s was started with %d inputs, want one", workflowId, len(payloads))
 	}
-	if location == "" {
-		s.deps.Log.Warn("a buried artifact's bytes were not found to remove", xlog.String("record", workflowId))
-		return
+	if err := converter.GetDefaultDataConverter().FromPayload(payloads[0], &input); err != nil {
+		return ref.BlobRef{}, fmt.Errorf("input of %s: %w", workflowId, err)
 	}
-	if err := s.deps.ArtifactOps.Delete(ctx, id.ArtifactId(name), ref.BlobRef{Location: location}); err != nil {
-		s.deps.Log.Error("a buried artifact's bytes stayed", xlog.String("record", workflowId), xlog.Err(err))
+	if input.Spec.Blob.Location == "" {
+		return ref.BlobRef{}, fmt.Errorf("%s names no bytes", workflowId)
 	}
+	return input.Spec.Blob, nil
 }
 
 // ensureContainer brings the (machine × run) worker container up on the

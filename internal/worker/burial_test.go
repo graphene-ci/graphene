@@ -625,20 +625,20 @@ func TestABuriedArtifactTakesItsBytes(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := blob.NewFS(t.TempDir())
-	_, err := store.Put(ctx, "ns", "blobs/report", strings.NewReader("the report"))
+	_, err := store.Put(ctx, "ns", "artifacts/00/upload", strings.NewReader("the report"))
 	require.NoError(t, err)
 	c, w := served(t)
 	c.open = map[string]string{"artifact/report": wire.ServerQueue}
 	c.stubborn = map[string]bool{"artifact/report": true}
 	c.history = map[string][]*historypb.HistoryEvent{"artifact/report": {
-		startEvent(t, map[string]any{"blob": map[string]string{"location": "blobs/report", "digest": "sha256:00"}}),
+		startEvent(t, map[string]any{"blob": map[string]string{"location": "artifacts/00/upload", "digest": "sha256:00"}}),
 		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, time.Now().Add(-time.Hour)),
 		taskEvent(enums.EVENT_TYPE_WORKFLOW_TASK_FAILED, time.Now().Add(time.Second)),
 	}}
 	w.deps.ArtifactOps = ops.NewArtifactOps("ns", store)
 	require.NoError(t, w.DeleteOne(ctx, "artifact/report"))
 	require.Len(t, c.terminated, 1)
-	exists, err := store.Exists(ctx, "ns", "blobs/report")
+	exists, err := store.Exists(ctx, "ns", "artifacts/00/upload")
 	require.NoError(t, err)
 	require.False(t, exists, "the bytes of a buried artifact stay for nothing")
 }

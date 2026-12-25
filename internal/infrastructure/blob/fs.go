@@ -79,7 +79,7 @@ func (f *FS) Delete(_ context.Context, namespace, location string) error {
 
 // List walks the namespace's tree under the prefix.
 func (f *FS) List(_ context.Context, namespace, prefix string) ([]string, error) {
-	root, err := f.path(namespace, "")
+	root, err := f.root(namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -113,9 +113,21 @@ func (f *FS) List(_ context.Context, namespace, prefix string) ([]string, error)
 }
 
 func (f *FS) path(namespace, location string) (string, error) {
+	root, err := f.root(namespace)
+	if err != nil {
+		return "", err
+	}
 	loc := filepath.Clean(strings.TrimPrefix(location, "/"))
-	if loc == "." || !filepath.IsLocal(loc) || namespace == "" || strings.ContainsAny(namespace, "/\\") {
+	if loc == "." || !filepath.IsLocal(loc) {
 		return "", fmt.Errorf("bad blob address %q/%q", namespace, location)
 	}
-	return filepath.Join(f.dir, namespace, filepath.FromSlash(loc)), nil
+	return filepath.Join(root, filepath.FromSlash(loc)), nil
+}
+
+// root is the namespace's directory.
+func (f *FS) root(namespace string) (string, error) {
+	if !filepath.IsLocal(namespace) || filepath.Clean(namespace) == "." || strings.ContainsAny(namespace, "/\\") {
+		return "", fmt.Errorf("bad blob namespace %q", namespace)
+	}
+	return filepath.Join(f.dir, namespace), nil
 }

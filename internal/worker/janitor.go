@@ -9,11 +9,15 @@ package worker
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/gopherex/xlog"
+	"go.temporal.io/api/serviceerror"
 
+	"github.com/graphene-ci/graphene/internal/infrastructure/blob"
 	"github.com/graphene-ci/pipeline/pkg/obs"
 )
 
@@ -58,7 +62,7 @@ func (s *Worker) SweepOrphanBlobs(ctx context.Context) (int, error) {
 	// sources/<id>/** — owned by a gitsource record.
 	n, err := s.sweepFamily(ctx, "sources/", 1, func(id string) bool {
 		_, _, _, err := s.DescribeGitSource(ctx, id)
-		return err == nil
+		return !recordGone(err)
 	})
 	removed += n
 	if err != nil {
@@ -71,7 +75,7 @@ func (s *Worker) SweepOrphanBlobs(ctx context.Context) (int, error) {
 			return true // unrecognized layout: never guess-delete
 		}
 		_, _, _, err := s.DescribeRevision(ctx, parts[0], parts[1])
-		return err == nil
+		return !recordGone(err)
 	})
 	removed += n
 	if err != nil {
@@ -80,10 +84,64 @@ func (s *Worker) SweepOrphanBlobs(ctx context.Context) (int, error) {
 	// uploads/<pipeline>/** — owned by a pipeline record.
 	n, err = s.sweepFamily(ctx, "uploads/", 1, func(id string) bool {
 		_, err := s.GetPipeline(ctx, id)
-		return err == nil
+		return !recordGone(err)
 	})
 	removed += n
-	return removed, err
+	if err != nil {
+		return removed, err
+	}
+	n, err = s.sweepReleased(ctx)
+	return removed + n, err
+}
+
+// recordGone reads a describe's error: only Temporal saying that there is
+// no such record means it is gone. A server that does not answer, a worker
+// that is not there, a history that does not replay say nothing about the
+// record, and its bytes are not removed on doubt.
+func recordGone(err error) bool {
+	var none *serviceerror.NotFound
+	return errors.As(err, &none)
+}
+
+// sweepReleased removes shared bytes whose records are all gone. A
+// location of the form "blobs/<sha256>" may serve several artifacts; the
+// finalizer of each only marks it, and here every running artifact is
+// asked where its bytes are. One that cannot be read stops the pass: it
+// may be the one that uses them. No new location is shared, so the marks
+// only run out; without any, nothing is asked.
+func (s *Worker) sweepReleased(ctx context.Context) (int, error) {
+	marks, err := s.deps.Blobs.List(ctx, s.deps.Namespace, blob.ReleasedPrefix)
+	if err != nil || len(marks) == 0 {
+		return 0, err
+	}
+	records, err := s.entityInfos(ctx, "ExecutionStatus = 'Running' AND EntityKind = 'artifact'")
+	if err != nil {
+		return 0, err
+	}
+	used := map[string]bool{}
+	for _, info := range records {
+		kept, err := s.artifactBlob(ctx, info.GetExecution().GetWorkflowId(), info.GetExecution().GetRunId())
+		if err != nil {
+			return 0, fmt.Errorf("released bytes are left for the next pass: %w", err)
+		}
+		used[kept.Location] = true
+	}
+	removed := 0
+	for _, mark := range marks {
+		location := blob.MarkedLocation(mark)
+		if used[location] {
+			continue // the mark waits for the records still there
+		}
+		// The bytes first: a mark without bytes is only looked at again.
+		if err := s.deps.Blobs.Delete(ctx, s.deps.Namespace, location); err != nil {
+			return removed, err
+		}
+		if err := s.deps.Blobs.Delete(ctx, s.deps.Namespace, mark); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 // sweepFamily lists one prefix family, groups blobs by their first

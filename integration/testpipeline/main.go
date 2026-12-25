@@ -134,6 +134,11 @@ func main() {
 		if state := art.Ready(ctx); !state.Verified {
 			return Result{}, fmt.Errorf("artifact not verified")
 		}
+		// The same content under another name, left to the run: it goes
+		// when the run ends, and the report keeps its own copy.
+		if twin := pipeline.NewArtifact(ctx, artifactName+"-twin", artifact.FromBytes([]byte(report))); !twin.Ready(ctx).Verified {
+			return Result{}, fmt.Errorf("twin artifact not verified")
+		}
 		baseline := pipeline.AttachArtifact(ctx, artifactName)
 		digest := baseline.Ready(ctx).Blob.Digest
 

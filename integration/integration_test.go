@@ -492,7 +492,7 @@ func TestFullContour(t *testing.T) {
 	// The artifact's bytes reached the blob store; the stand TTL then
 	// collects the record and its finalizer deletes the bytes.
 	awaitTrue(ctx, t, "stand TTL sweep of the artifact", func() bool {
-		left, _ := filepath.Glob(filepath.Join(blobDir, "default", "blobs", "*"))
+		left, _ := filepath.Glob(filepath.Join(blobDir, "default", "artifacts", "*", "*"))
 		return len(left) == 0
 	})
 
@@ -726,6 +726,14 @@ func TestFullContour(t *testing.T) {
 			len(recordsOf("docker-volume", deadStandVolume)) == 1 &&
 			len(recordsOf("artifact", "e2e-report-dead-stand")) == 1
 	})
+	// The run is over and took its own artifact of the same content along;
+	// the one on the stand still has its bytes.
+	awaitTrue(ctx, t, "the run's twin artifact is gone", func() bool {
+		return len(recordsOf("artifact", "e2e-report-dead-stand-twin")) == 0
+	})
+	if left, _ := filepath.Glob(filepath.Join(blobDir, "default", "artifacts", "*", "*")); len(left) != 1 {
+		t.Fatalf("one artifact is left, with %d files: %v", len(left), left)
+	}
 	// The stand ends from outside, without its cleanup — as one that
 	// cannot replay its history is buried, or as one that crashed.
 	if err := srv.Client().TerminateWorkflow(ctx, "stand/e2e", "", "ended without its cleanup"); err != nil {
@@ -734,7 +742,7 @@ func TestFullContour(t *testing.T) {
 	// Awaited together with the run's own executor, or it outlives the
 	// contour: the reaper stops it on a tick after the run is over.
 	awaitTrue(ctx, t, "the dead stand's records are taken down with their bytes", func() bool {
-		left, _ := filepath.Glob(filepath.Join(blobDir, "default", "blobs", "*"))
+		left, _ := filepath.Glob(filepath.Join(blobDir, "default", "artifacts", "*", "*"))
 		return len(recordsOf("docker-volume", deadStandVolume)) == 0 &&
 			len(recordsOf("artifact", "e2e-report-dead-stand")) == 0 &&
 			len(left) == 0 &&

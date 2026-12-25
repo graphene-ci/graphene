@@ -85,8 +85,9 @@ func (w *WorkerPlane) PublishCapability(ctx context.Context, req *workerplanev1.
 	return &workerplanev1.PublishCapabilityResponse{}, nil
 }
 
-// PutBlob receives the bytes, addresses them by content, and stores
-// them: the digest is computed HERE — a client cannot lie about it.
+// PutBlob receives the bytes and stores them at a location of their own
+// (blob.UploadLocation); the digest is computed HERE — a client cannot lie
+// about it.
 func (w *WorkerPlane) PutBlob(stream workerplanev1.BlobsAPI_PutBlobServer) error {
 	namespace, err := scope(stream.Context(), auth.RoleRun, auth.RoleAdmin)
 	if err != nil {
@@ -123,7 +124,7 @@ func (w *WorkerPlane) PutBlob(stream workerplanev1.BlobsAPI_PutBlobServer) error
 		size += int64(n)
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
-	location := "blobs/" + sum
+	location := blob.UploadLocation(sum)
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return status.Error(codes.Internal, err.Error())
 	}
