@@ -271,6 +271,62 @@ func (q MetricsQuery) Validate() error {
 // (a PromQL range response).
 type Metrics interface {
 	Series(ctx context.Context, sel Selector, q MetricsQuery) (json.RawMessage, error)
+	// MetricSeries lists which series the record has, without samples.
+	MetricSeries(ctx context.Context, sel Selector, q SeriesQuery) (SeriesList, error)
+}
+
+// Limits of a series listing.
+const (
+	DefaultSeriesLimit = 10000
+	MaxSeriesLimit     = 50000
+	// maxSeriesRead bounds how many series one listing reads off the
+	// backend before it calls the answer truncated.
+	maxSeriesRead = 500000
+)
+
+// MetricName is the label that holds a metric's name.
+const MetricName = "__name__"
+
+// SeriesQuery asks which series a record has within a window.
+type SeriesQuery struct {
+	Start, End time.Time
+	// By are the labels to tell series apart by; empty means MetricName.
+	By []string
+	// Labels narrow the series to those whose label equals the value.
+	Labels map[string]string
+	// Limit caps the groups; zero means DefaultSeriesLimit.
+	Limit int
+}
+
+// WithWindow fills the bounds the caller left unset, as MetricsQuery's.
+func (q SeriesQuery) WithWindow(now time.Time) SeriesQuery {
+	w := MetricsQuery{Start: q.Start, End: q.End}.WithWindow(now)
+	q.Start, q.End = w.Start, w.End
+	return q
+}
+
+// Validate refuses a listing larger than one answer may be.
+func (q SeriesQuery) Validate() error {
+	if q.Limit > MaxSeriesLimit {
+		return &ClientError{Msg: fmt.Sprintf("limit %d is above %d", q.Limit, MaxSeriesLimit)}
+	}
+	return nil
+}
+
+// SeriesList is the record's series grouped by the labels By names.
+type SeriesList struct {
+	By []string
+	// Groups are sorted by their values.
+	Groups []SeriesGroup
+	// Truncated: there was more than the list holds.
+	Truncated bool
+}
+
+// SeriesGroup is the series that share the values of By, in its order;
+// a label they do not have is empty.
+type SeriesGroup struct {
+	Values []string
+	Series int64
 }
 
 // Traces reads dimension 5; the result is standard Jaeger JSON. Params
@@ -310,9 +366,17 @@ var ErrScopedQueryUnsupported = errors.New("this backend cannot scope an arbitra
 // BackendError.
 func readBackend(backend string, resp *http.Response, limit int64) ([]byte, error) {
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, &BackendError{Backend: backend, Status: resp.StatusCode, Body: string(raw)}
+	if err := refusal(backend, resp); err != nil {
+		return nil, err
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, limit))
+}
+
+// refusal is a non-2xx reply as a BackendError.
+func refusal(backend string, resp *http.Response) error {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return &BackendError{Backend: backend, Status: resp.StatusCode, Body: string(raw)}
 }

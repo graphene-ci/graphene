@@ -28,6 +28,10 @@ service ObserveAPI {
   // Metrics is dimension 4: one snapshot chunk (the backend's PromQL
   // range JSON), then — with follow — live OTLP metric chunks.
   rpc Metrics(MetricsRequest) returns (stream MetricsChunk);
+  // MetricSeries lists which metric series a record has — the label sets,
+  // no samples: the backend answers it from its index, where a PromQL
+  // query over the same window reads every point.
+  rpc MetricSeries(MetricSeriesRequest) returns (MetricSeriesResponse);
   // Trace is dimension 5: one snapshot chunk (Jaeger JSON), then —
   // with follow — live OTLP span chunks.
   rpc Trace(TraceRequest) returns (stream TraceChunk);
@@ -198,6 +202,41 @@ message MetricsChunk {
     bytes otlp = 2;
     int64 dropped = 3;
   }
+}
+
+message MetricSeriesRequest {
+  // Ref names the record; required.
+  string ref = 1;
+  // The window: end now, start an hour before, unless said otherwise. A
+  // backend may round it to whole days.
+  int64 start_unix_nano = 2;
+  int64 end_unix_nano = 3;
+  // By are the labels to tell series apart by; empty means the metric's
+  // name, "__name__", alone.
+  repeated string by = 4;
+  // Labels narrow the series to those whose label equals the value — one
+  // machine, one container. A backend refuses a search over too many
+  // series (VictoriaMetrics: -search.maxSeries, 30000 by default); this
+  // is how a large record is read in parts.
+  map<string, string> labels = 5;
+  // Limit caps the groups in the answer: 10000 when zero, at most 50000.
+  int32 limit = 6;
+}
+
+message MetricSeriesResponse {
+  // By are the labels the values below are of, in order.
+  repeated string by = 1;
+  message Group {
+    // Values are the group's label values in the order of by; empty for a
+    // label its series do not have.
+    repeated string values = 1;
+    // Series is how many series the group has.
+    int64 series = 2;
+  }
+  // Groups are sorted by their values.
+  repeated Group groups = 2;
+  // Truncated: there was more than the answer holds.
+  bool truncated = 3;
 }
 
 message TraceRequest {

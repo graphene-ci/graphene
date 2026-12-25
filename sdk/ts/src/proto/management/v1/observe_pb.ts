@@ -20,7 +20,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file proto/management/v1/observe.proto.
  */
 export const file_proto_management_v1_observe: GenFile = /*@__PURE__*/
-  fileDesc("CiFwcm90by9tYW5hZ2VtZW50L3YxL29ic2VydmUucHJvdG8SFmdyYXBoZW5lLm1hbmFnZW1lbnQudjEiIgoTT2JzZXJ2ZVN0YXRlUmVxdWVzdBILCgNyZWYYASABKAkiWgoUT2JzZXJ2ZVN0YXRlUmVzcG9uc2USDgoGc3RhdHVzGAEgASgJEjIKCHJlc291cmNlGAIgASgLMiAuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5SZXNvdXJjZSJoCg1FdmVudHNSZXF1ZXN0EgsKA3JlZhgBIAEoCRIWCg5hZnRlcl9ldmVudF9pZBgCIAEoAxIOCgZmb2xsb3cYAyABKAgSEwoLYWN0aXZpdHlfaWQYBCABKAkSDQoFa2luZHMYBSADKAki0AEKBUV2ZW50EhAKCGV2ZW50X2lkGAEgASgDEhYKDnRpbWVfdW5peF9uYW5vGAIgASgDEgwKBGtpbmQYAyABKAkSDwoHc3ViamVjdBgEIAEoCRINCgVhZ2VudBgFIAEoCRIOCgZzdGF0dXMYBiABKAkSDQoFZXJyb3IYByABKAkSDwoHYXR0ZW1wdBgIIAEoBRINCgVpbnB1dBgJIAEoDBIOCgZyZXN1bHQYCiABKAwSCwoDcmF3GAsgASgMEhMKC2FjdGl2aXR5X2lkGAwgASgJIu4BCgtMb2dzUmVxdWVzdBILCgNyZWYYASABKAkSDgoGZm9sbG93GAIgASgIEhcKD3NpbmNlX3VuaXhfbmFubxgDIAEoAxIXCg91bnRpbF91bml4X25hbm8YBSABKAMSDQoFcXVlcnkYBCABKAkSDQoFbGltaXQYBiABKAUSDQoFb3JkZXIYByABKAkSEgoKcGFnZV90b2tlbhgIIAEoCRISCgpzZXZlcml0aWVzGAkgAygJEg4KBnN0cmVhbRgKIAEoCRINCgVhZ2VudBgLIAEoCRIOCgZlbnRpdHkYDCABKAkSDAoEdGV4dBgNIAEoCSJHCgdMb2dQYWdlEhAKCHJldHVybmVkGAEgASgFEhEKCXRydW5jYXRlZBgCIAEoCBIXCg9uZXh0X3BhZ2VfdG9rZW4YAyABKAkiaQoQTG9nRmFjZXRzUmVxdWVzdBI2CglzZWxlY3Rpb24YASABKAsyIy5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ3NSZXF1ZXN0Eg4KBmZpZWxkcxgCIAMoCRINCgVsaW1pdBgDIAEoBSLTAQoRTG9nRmFjZXRzUmVzcG9uc2USPwoGZmFjZXRzGAEgAygLMi8uZ3JhcGhlbmUubWFuYWdlbWVudC52MS5Mb2dGYWNldHNSZXNwb25zZS5GYWNldBokCgVWYWx1ZRINCgV2YWx1ZRgBIAEoCRIMCgRoaXRzGAIgASgDGlcKBUZhY2V0Eg0KBWZpZWxkGAEgASgJEj8KBnZhbHVlcxgCIAMoCzIvLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTG9nRmFjZXRzUmVzcG9uc2UuVmFsdWUivQEKCUxvZ1JlY29yZBIWCg50aW1lX3VuaXhfbmFubxgBIAEoAxIQCghzZXZlcml0eRgCIAEoCRIMCgRib2R5GAMgASgJEkUKCmF0dHJpYnV0ZXMYBCADKAsyMS5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ1JlY29yZC5BdHRyaWJ1dGVzRW50cnkaMQoPQXR0cmlidXRlc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEijAEKCExvZ0NodW5rEjMKBnJlY29yZBgBIAEoCzIhLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTG9nUmVjb3JkSAASEQoHZHJvcHBlZBgCIAEoA0gAEi8KBHBhZ2UYAyABKAsyHy5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ1BhZ2VIAEIHCgVjaHVuayKCAQoOTWV0cmljc1JlcXVlc3QSCwoDcmVmGAEgASgJEhcKD3N0YXJ0X3VuaXhfbmFubxgCIAEoAxIVCg1lbmRfdW5peF9uYW5vGAMgASgDEg4KBmZvbGxvdxgEIAEoCBINCgVxdWVyeRgFIAEoCRIUCgxzdGVwX3NlY29uZHMYBiABKAUiTgoMTWV0cmljc0NodW5rEhIKCHNuYXBzaG90GAEgASgMSAASDgoEb3RscBgCIAEoDEgAEhEKB2Ryb3BwZWQYAyABKANIAEIHCgVjaHVuayJJCgxUcmFjZVJlcXVlc3QSCwoDcmVmGAEgASgJEg4KBmZvbGxvdxgCIAEoCBINCgVxdWVyeRgDIAEoCRINCgVsaW1pdBgEIAEoBSJMCgpUcmFjZUNodW5rEhIKCHNuYXBzaG90GAEgASgMSAASDgoEb3RscBgCIAEoDEgAEhEKB2Ryb3BwZWQYAyABKANIAEIHCgVjaHVuazKlBAoKT2JzZXJ2ZUFQSRJiCgVTdGF0ZRIrLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuT2JzZXJ2ZVN0YXRlUmVxdWVzdBosLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuT2JzZXJ2ZVN0YXRlUmVzcG9uc2USUAoGRXZlbnRzEiUuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5FdmVudHNSZXF1ZXN0Gh0uZ3JhcGhlbmUubWFuYWdlbWVudC52MS5FdmVudDABEk8KBExvZ3MSIy5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ3NSZXF1ZXN0GiAuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5Mb2dDaHVuazABEmAKCUxvZ0ZhY2V0cxIoLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTG9nRmFjZXRzUmVxdWVzdBopLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTG9nRmFjZXRzUmVzcG9uc2USWQoHTWV0cmljcxImLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTWV0cmljc1JlcXVlc3QaJC5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLk1ldHJpY3NDaHVuazABElMKBVRyYWNlEiQuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5UcmFjZVJlcXVlc3QaIi5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLlRyYWNlQ2h1bmswAUJGWkRnaXRodWIuY29tL2dyYXBoZW5lLWNpL2dyYXBoZW5lL3BrZy9wcm90by9tYW5hZ2VtZW50L3YxO21hbmFnZW1lbnR2MWIGcHJvdG8z", [file_proto_management_v1_resources]);
+  fileDesc("CiFwcm90by9tYW5hZ2VtZW50L3YxL29ic2VydmUucHJvdG8SFmdyYXBoZW5lLm1hbmFnZW1lbnQudjEiIgoTT2JzZXJ2ZVN0YXRlUmVxdWVzdBILCgNyZWYYASABKAkiWgoUT2JzZXJ2ZVN0YXRlUmVzcG9uc2USDgoGc3RhdHVzGAEgASgJEjIKCHJlc291cmNlGAIgASgLMiAuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5SZXNvdXJjZSJoCg1FdmVudHNSZXF1ZXN0EgsKA3JlZhgBIAEoCRIWCg5hZnRlcl9ldmVudF9pZBgCIAEoAxIOCgZmb2xsb3cYAyABKAgSEwoLYWN0aXZpdHlfaWQYBCABKAkSDQoFa2luZHMYBSADKAki0AEKBUV2ZW50EhAKCGV2ZW50X2lkGAEgASgDEhYKDnRpbWVfdW5peF9uYW5vGAIgASgDEgwKBGtpbmQYAyABKAkSDwoHc3ViamVjdBgEIAEoCRINCgVhZ2VudBgFIAEoCRIOCgZzdGF0dXMYBiABKAkSDQoFZXJyb3IYByABKAkSDwoHYXR0ZW1wdBgIIAEoBRINCgVpbnB1dBgJIAEoDBIOCgZyZXN1bHQYCiABKAwSCwoDcmF3GAsgASgMEhMKC2FjdGl2aXR5X2lkGAwgASgJIu4BCgtMb2dzUmVxdWVzdBILCgNyZWYYASABKAkSDgoGZm9sbG93GAIgASgIEhcKD3NpbmNlX3VuaXhfbmFubxgDIAEoAxIXCg91bnRpbF91bml4X25hbm8YBSABKAMSDQoFcXVlcnkYBCABKAkSDQoFbGltaXQYBiABKAUSDQoFb3JkZXIYByABKAkSEgoKcGFnZV90b2tlbhgIIAEoCRISCgpzZXZlcml0aWVzGAkgAygJEg4KBnN0cmVhbRgKIAEoCRINCgVhZ2VudBgLIAEoCRIOCgZlbnRpdHkYDCABKAkSDAoEdGV4dBgNIAEoCSJHCgdMb2dQYWdlEhAKCHJldHVybmVkGAEgASgFEhEKCXRydW5jYXRlZBgCIAEoCBIXCg9uZXh0X3BhZ2VfdG9rZW4YAyABKAkiaQoQTG9nRmFjZXRzUmVxdWVzdBI2CglzZWxlY3Rpb24YASABKAsyIy5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ3NSZXF1ZXN0Eg4KBmZpZWxkcxgCIAMoCRINCgVsaW1pdBgDIAEoBSLTAQoRTG9nRmFjZXRzUmVzcG9uc2USPwoGZmFjZXRzGAEgAygLMi8uZ3JhcGhlbmUubWFuYWdlbWVudC52MS5Mb2dGYWNldHNSZXNwb25zZS5GYWNldBokCgVWYWx1ZRINCgV2YWx1ZRgBIAEoCRIMCgRoaXRzGAIgASgDGlcKBUZhY2V0Eg0KBWZpZWxkGAEgASgJEj8KBnZhbHVlcxgCIAMoCzIvLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTG9nRmFjZXRzUmVzcG9uc2UuVmFsdWUivQEKCUxvZ1JlY29yZBIWCg50aW1lX3VuaXhfbmFubxgBIAEoAxIQCghzZXZlcml0eRgCIAEoCRIMCgRib2R5GAMgASgJEkUKCmF0dHJpYnV0ZXMYBCADKAsyMS5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ1JlY29yZC5BdHRyaWJ1dGVzRW50cnkaMQoPQXR0cmlidXRlc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEijAEKCExvZ0NodW5rEjMKBnJlY29yZBgBIAEoCzIhLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTG9nUmVjb3JkSAASEQoHZHJvcHBlZBgCIAEoA0gAEi8KBHBhZ2UYAyABKAsyHy5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ1BhZ2VIAEIHCgVjaHVuayKCAQoOTWV0cmljc1JlcXVlc3QSCwoDcmVmGAEgASgJEhcKD3N0YXJ0X3VuaXhfbmFubxgCIAEoAxIVCg1lbmRfdW5peF9uYW5vGAMgASgDEg4KBmZvbGxvdxgEIAEoCBINCgVxdWVyeRgFIAEoCRIUCgxzdGVwX3NlY29uZHMYBiABKAUiTgoMTWV0cmljc0NodW5rEhIKCHNuYXBzaG90GAEgASgMSAASDgoEb3RscBgCIAEoDEgAEhEKB2Ryb3BwZWQYAyABKANIAEIHCgVjaHVuayLlAQoTTWV0cmljU2VyaWVzUmVxdWVzdBILCgNyZWYYASABKAkSFwoPc3RhcnRfdW5peF9uYW5vGAIgASgDEhUKDWVuZF91bml4X25hbm8YAyABKAMSCgoCYnkYBCADKAkSRwoGbGFiZWxzGAUgAygLMjcuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5NZXRyaWNTZXJpZXNSZXF1ZXN0LkxhYmVsc0VudHJ5Eg0KBWxpbWl0GAYgASgFGi0KC0xhYmVsc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEiogEKFE1ldHJpY1Nlcmllc1Jlc3BvbnNlEgoKAmJ5GAEgAygJEkIKBmdyb3VwcxgCIAMoCzIyLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTWV0cmljU2VyaWVzUmVzcG9uc2UuR3JvdXASEQoJdHJ1bmNhdGVkGAMgASgIGicKBUdyb3VwEg4KBnZhbHVlcxgBIAMoCRIOCgZzZXJpZXMYAiABKAMiSQoMVHJhY2VSZXF1ZXN0EgsKA3JlZhgBIAEoCRIOCgZmb2xsb3cYAiABKAgSDQoFcXVlcnkYAyABKAkSDQoFbGltaXQYBCABKAUiTAoKVHJhY2VDaHVuaxISCghzbmFwc2hvdBgBIAEoDEgAEg4KBG90bHAYAiABKAxIABIRCgdkcm9wcGVkGAMgASgDSABCBwoFY2h1bmsykAUKCk9ic2VydmVBUEkSYgoFU3RhdGUSKy5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLk9ic2VydmVTdGF0ZVJlcXVlc3QaLC5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLk9ic2VydmVTdGF0ZVJlc3BvbnNlElAKBkV2ZW50cxIlLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuRXZlbnRzUmVxdWVzdBodLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuRXZlbnQwARJPCgRMb2dzEiMuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5Mb2dzUmVxdWVzdBogLmdyYXBoZW5lLm1hbmFnZW1lbnQudjEuTG9nQ2h1bmswARJgCglMb2dGYWNldHMSKC5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ0ZhY2V0c1JlcXVlc3QaKS5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLkxvZ0ZhY2V0c1Jlc3BvbnNlElkKB01ldHJpY3MSJi5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLk1ldHJpY3NSZXF1ZXN0GiQuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5NZXRyaWNzQ2h1bmswARJpCgxNZXRyaWNTZXJpZXMSKy5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLk1ldHJpY1Nlcmllc1JlcXVlc3QaLC5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLk1ldHJpY1Nlcmllc1Jlc3BvbnNlElMKBVRyYWNlEiQuZ3JhcGhlbmUubWFuYWdlbWVudC52MS5UcmFjZVJlcXVlc3QaIi5ncmFwaGVuZS5tYW5hZ2VtZW50LnYxLlRyYWNlQ2h1bmswAUJGWkRnaXRodWIuY29tL2dyYXBoZW5lLWNpL2dyYXBoZW5lL3BrZy9wcm90by9tYW5hZ2VtZW50L3YxO21hbmFnZW1lbnR2MWIGcHJvdG8z", [file_proto_management_v1_resources]);
 
 /**
  * @generated from message graphene.management.v1.ObserveStateRequest
@@ -604,6 +604,123 @@ export const MetricsChunkSchema: GenMessage<MetricsChunk> = /*@__PURE__*/
   messageDesc(file_proto_management_v1_observe, 11);
 
 /**
+ * @generated from message graphene.management.v1.MetricSeriesRequest
+ */
+export type MetricSeriesRequest = Message<"graphene.management.v1.MetricSeriesRequest"> & {
+  /**
+   * Ref names the record; required.
+   *
+   * @generated from field: string ref = 1;
+   */
+  ref: string;
+
+  /**
+   * The window: end now, start an hour before, unless said otherwise. A
+   * backend may round it to whole days.
+   *
+   * @generated from field: int64 start_unix_nano = 2;
+   */
+  startUnixNano: bigint;
+
+  /**
+   * @generated from field: int64 end_unix_nano = 3;
+   */
+  endUnixNano: bigint;
+
+  /**
+   * By are the labels to tell series apart by; empty means the metric's
+   * name, "__name__", alone.
+   *
+   * @generated from field: repeated string by = 4;
+   */
+  by: string[];
+
+  /**
+   * Labels narrow the series to those whose label equals the value — one
+   * machine, one container. A backend refuses a search over too many
+   * series (VictoriaMetrics: -search.maxSeries, 30000 by default); this
+   * is how a large record is read in parts.
+   *
+   * @generated from field: map<string, string> labels = 5;
+   */
+  labels: { [key: string]: string };
+
+  /**
+   * Limit caps the groups in the answer: 10000 when zero, at most 50000.
+   *
+   * @generated from field: int32 limit = 6;
+   */
+  limit: number;
+};
+
+/**
+ * Describes the message graphene.management.v1.MetricSeriesRequest.
+ * Use `create(MetricSeriesRequestSchema)` to create a new message.
+ */
+export const MetricSeriesRequestSchema: GenMessage<MetricSeriesRequest> = /*@__PURE__*/
+  messageDesc(file_proto_management_v1_observe, 12);
+
+/**
+ * @generated from message graphene.management.v1.MetricSeriesResponse
+ */
+export type MetricSeriesResponse = Message<"graphene.management.v1.MetricSeriesResponse"> & {
+  /**
+   * By are the labels the values below are of, in order.
+   *
+   * @generated from field: repeated string by = 1;
+   */
+  by: string[];
+
+  /**
+   * Groups are sorted by their values.
+   *
+   * @generated from field: repeated graphene.management.v1.MetricSeriesResponse.Group groups = 2;
+   */
+  groups: MetricSeriesResponse_Group[];
+
+  /**
+   * Truncated: there was more than the answer holds.
+   *
+   * @generated from field: bool truncated = 3;
+   */
+  truncated: boolean;
+};
+
+/**
+ * Describes the message graphene.management.v1.MetricSeriesResponse.
+ * Use `create(MetricSeriesResponseSchema)` to create a new message.
+ */
+export const MetricSeriesResponseSchema: GenMessage<MetricSeriesResponse> = /*@__PURE__*/
+  messageDesc(file_proto_management_v1_observe, 13);
+
+/**
+ * @generated from message graphene.management.v1.MetricSeriesResponse.Group
+ */
+export type MetricSeriesResponse_Group = Message<"graphene.management.v1.MetricSeriesResponse.Group"> & {
+  /**
+   * Values are the group's label values in the order of by; empty for a
+   * label its series do not have.
+   *
+   * @generated from field: repeated string values = 1;
+   */
+  values: string[];
+
+  /**
+   * Series is how many series the group has.
+   *
+   * @generated from field: int64 series = 2;
+   */
+  series: bigint;
+};
+
+/**
+ * Describes the message graphene.management.v1.MetricSeriesResponse.Group.
+ * Use `create(MetricSeriesResponse_GroupSchema)` to create a new message.
+ */
+export const MetricSeriesResponse_GroupSchema: GenMessage<MetricSeriesResponse_Group> = /*@__PURE__*/
+  messageDesc(file_proto_management_v1_observe, 13, 0);
+
+/**
  * @generated from message graphene.management.v1.TraceRequest
  */
 export type TraceRequest = Message<"graphene.management.v1.TraceRequest"> & {
@@ -641,7 +758,7 @@ export type TraceRequest = Message<"graphene.management.v1.TraceRequest"> & {
  * Use `create(TraceRequestSchema)` to create a new message.
  */
 export const TraceRequestSchema: GenMessage<TraceRequest> = /*@__PURE__*/
-  messageDesc(file_proto_management_v1_observe, 12);
+  messageDesc(file_proto_management_v1_observe, 14);
 
 /**
  * @generated from message graphene.management.v1.TraceChunk
@@ -681,7 +798,7 @@ export type TraceChunk = Message<"graphene.management.v1.TraceChunk"> & {
  * Use `create(TraceChunkSchema)` to create a new message.
  */
 export const TraceChunkSchema: GenMessage<TraceChunk> = /*@__PURE__*/
-  messageDesc(file_proto_management_v1_observe, 13);
+  messageDesc(file_proto_management_v1_observe, 15);
 
 /**
  * @generated from service graphene.management.v1.ObserveAPI
@@ -740,6 +857,18 @@ export const ObserveAPI: GenService<{
     methodKind: "server_streaming";
     input: typeof MetricsRequestSchema;
     output: typeof MetricsChunkSchema;
+  },
+  /**
+   * MetricSeries lists which metric series a record has — the label sets,
+   * no samples: the backend answers it from its index, where a PromQL
+   * query over the same window reads every point.
+   *
+   * @generated from rpc graphene.management.v1.ObserveAPI.MetricSeries
+   */
+  metricSeries: {
+    methodKind: "unary";
+    input: typeof MetricSeriesRequestSchema;
+    output: typeof MetricSeriesResponseSchema;
   },
   /**
    * Trace is dimension 5: one snapshot chunk (Jaeger JSON), then —

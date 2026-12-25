@@ -27,12 +27,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ObserveAPI_State_FullMethodName     = "/graphene.management.v1.ObserveAPI/State"
-	ObserveAPI_Events_FullMethodName    = "/graphene.management.v1.ObserveAPI/Events"
-	ObserveAPI_Logs_FullMethodName      = "/graphene.management.v1.ObserveAPI/Logs"
-	ObserveAPI_LogFacets_FullMethodName = "/graphene.management.v1.ObserveAPI/LogFacets"
-	ObserveAPI_Metrics_FullMethodName   = "/graphene.management.v1.ObserveAPI/Metrics"
-	ObserveAPI_Trace_FullMethodName     = "/graphene.management.v1.ObserveAPI/Trace"
+	ObserveAPI_State_FullMethodName        = "/graphene.management.v1.ObserveAPI/State"
+	ObserveAPI_Events_FullMethodName       = "/graphene.management.v1.ObserveAPI/Events"
+	ObserveAPI_Logs_FullMethodName         = "/graphene.management.v1.ObserveAPI/Logs"
+	ObserveAPI_LogFacets_FullMethodName    = "/graphene.management.v1.ObserveAPI/LogFacets"
+	ObserveAPI_Metrics_FullMethodName      = "/graphene.management.v1.ObserveAPI/Metrics"
+	ObserveAPI_MetricSeries_FullMethodName = "/graphene.management.v1.ObserveAPI/MetricSeries"
+	ObserveAPI_Trace_FullMethodName        = "/graphene.management.v1.ObserveAPI/Trace"
 )
 
 // ObserveAPIClient is the client API for ObserveAPI service.
@@ -53,6 +54,10 @@ type ObserveAPIClient interface {
 	// Metrics is dimension 4: one snapshot chunk (the backend's PromQL
 	// range JSON), then — with follow — live OTLP metric chunks.
 	Metrics(ctx context.Context, in *MetricsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[MetricsChunk], error)
+	// MetricSeries lists which metric series a record has — the label sets,
+	// no samples: the backend answers it from its index, where a PromQL
+	// query over the same window reads every point.
+	MetricSeries(ctx context.Context, in *MetricSeriesRequest, opts ...grpc.CallOption) (*MetricSeriesResponse, error)
 	// Trace is dimension 5: one snapshot chunk (Jaeger JSON), then —
 	// with follow — live OTLP span chunks.
 	Trace(ctx context.Context, in *TraceRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TraceChunk], error)
@@ -143,6 +148,16 @@ func (c *observeAPIClient) Metrics(ctx context.Context, in *MetricsRequest, opts
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ObserveAPI_MetricsClient = grpc.ServerStreamingClient[MetricsChunk]
 
+func (c *observeAPIClient) MetricSeries(ctx context.Context, in *MetricSeriesRequest, opts ...grpc.CallOption) (*MetricSeriesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MetricSeriesResponse)
+	err := c.cc.Invoke(ctx, ObserveAPI_MetricSeries_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *observeAPIClient) Trace(ctx context.Context, in *TraceRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TraceChunk], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &ObserveAPI_ServiceDesc.Streams[3], ObserveAPI_Trace_FullMethodName, cOpts...)
@@ -180,6 +195,10 @@ type ObserveAPIServer interface {
 	// Metrics is dimension 4: one snapshot chunk (the backend's PromQL
 	// range JSON), then — with follow — live OTLP metric chunks.
 	Metrics(*MetricsRequest, grpc.ServerStreamingServer[MetricsChunk]) error
+	// MetricSeries lists which metric series a record has — the label sets,
+	// no samples: the backend answers it from its index, where a PromQL
+	// query over the same window reads every point.
+	MetricSeries(context.Context, *MetricSeriesRequest) (*MetricSeriesResponse, error)
 	// Trace is dimension 5: one snapshot chunk (Jaeger JSON), then —
 	// with follow — live OTLP span chunks.
 	Trace(*TraceRequest, grpc.ServerStreamingServer[TraceChunk]) error
@@ -207,6 +226,9 @@ func (UnimplementedObserveAPIServer) LogFacets(context.Context, *LogFacetsReques
 }
 func (UnimplementedObserveAPIServer) Metrics(*MetricsRequest, grpc.ServerStreamingServer[MetricsChunk]) error {
 	return status.Error(codes.Unimplemented, "method Metrics not implemented")
+}
+func (UnimplementedObserveAPIServer) MetricSeries(context.Context, *MetricSeriesRequest) (*MetricSeriesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method MetricSeries not implemented")
 }
 func (UnimplementedObserveAPIServer) Trace(*TraceRequest, grpc.ServerStreamingServer[TraceChunk]) error {
 	return status.Error(codes.Unimplemented, "method Trace not implemented")
@@ -301,6 +323,24 @@ func _ObserveAPI_Metrics_Handler(srv interface{}, stream grpc.ServerStream) erro
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ObserveAPI_MetricsServer = grpc.ServerStreamingServer[MetricsChunk]
 
+func _ObserveAPI_MetricSeries_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MetricSeriesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ObserveAPIServer).MetricSeries(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ObserveAPI_MetricSeries_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ObserveAPIServer).MetricSeries(ctx, req.(*MetricSeriesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ObserveAPI_Trace_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(TraceRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -326,6 +366,10 @@ var ObserveAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "LogFacets",
 			Handler:    _ObserveAPI_LogFacets_Handler,
+		},
+		{
+			MethodName: "MetricSeries",
+			Handler:    _ObserveAPI_MetricSeries_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

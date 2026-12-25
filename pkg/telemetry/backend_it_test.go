@@ -476,4 +476,36 @@ func TestScopedQueriesAgainstVictoria(t *testing.T) {
 			t.Fatalf("another run through the expression: %v", got)
 		}
 	})
+
+	t.Run("metric series", func(t *testing.T) {
+		// After "metrics": the subject's series are there. The index knows
+		// the siblings' too, and the listing must not.
+		list := func(q SeriesQuery) SeriesList {
+			t.Helper()
+			q.Start, q.End = t0.Add(-time.Minute), t0.Add(3*time.Minute)
+			got, err := metrics.MetricSeries(ctx, subject, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		by := []string{MetricName, "graphene.namespace", "graphene.run"}
+		got := list(SeriesQuery{By: by})
+		if len(got.Groups) != 1 || strings.Join(got.Groups[0].Values, ",") != "demo_ops,alpha,r1" || got.Groups[0].Series != 1 || got.Truncated {
+			t.Fatalf("the record's series: %+v", got)
+		}
+		if got := list(SeriesQuery{Labels: map[string]string{MetricName: "demo_ops"}}); len(got.Groups) != 1 {
+			t.Fatalf("narrowed by name: %+v", got)
+		}
+		for _, labels := range []map[string]string{
+			{"graphene.run": "r2"},
+			{"graphene.namespace": "beta"},
+			{`x"="y"} or {"graphene.namespace`: "beta"},
+			{"graphene.run": `r1"} or {"graphene.namespace"="beta`},
+		} {
+			if got := list(SeriesQuery{By: by, Labels: labels}); len(got.Groups) != 0 {
+				t.Fatalf("labels %v reached %+v", labels, got.Groups)
+			}
+		}
+	})
 }

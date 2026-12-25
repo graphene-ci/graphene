@@ -483,6 +483,42 @@ func (o *Observe) Metrics(ctx context.Context, creq *connect.Request[managementv
 		})
 }
 
+// MetricSeries lists which series a record has, off the backend's index.
+func (o *Observe) MetricSeries(ctx context.Context, creq *connect.Request[managementv1.MetricSeriesRequest]) (*connect.Response[managementv1.MetricSeriesResponse], error) {
+	req := creq.Msg
+	if req.GetRef() == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("series are listed within one record: name its ref"))
+	}
+	sel, err := o.subject(ctx, req.GetRef())
+	if err != nil {
+		return nil, asConnectError(err)
+	}
+	if o.MetricsBackend == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errNoBackend)
+	}
+	list, err := o.MetricsBackend.MetricSeries(ctx, sel, seriesQueryOf(req))
+	if err != nil {
+		return nil, backendError(err)
+	}
+	out := &managementv1.MetricSeriesResponse{By: list.By, Truncated: list.Truncated}
+	for _, g := range list.Groups {
+		out.Groups = append(out.Groups, &managementv1.MetricSeriesResponse_Group{Values: g.Values, Series: g.Series})
+	}
+	return connect.NewResponse(out), nil
+}
+
+// seriesQueryOf reads a series listing off the wire.
+func seriesQueryOf(req *managementv1.MetricSeriesRequest) telemetry.SeriesQuery {
+	q := telemetry.SeriesQuery{By: req.GetBy(), Labels: req.GetLabels(), Limit: int(req.GetLimit())}
+	if req.GetStartUnixNano() > 0 {
+		q.Start = time.Unix(0, req.GetStartUnixNano())
+	}
+	if req.GetEndUnixNano() > 0 {
+		q.End = time.Unix(0, req.GetEndUnixNano())
+	}
+	return q.WithWindow(time.Now())
+}
+
 // Trace streams dimension 5: one snapshot chunk — Jaeger JSON of the
 // record's traces, narrowed by the caller's search parameters inside the
 // record's scope — then, with follow, live OTLP span batches.

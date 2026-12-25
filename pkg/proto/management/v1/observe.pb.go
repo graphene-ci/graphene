@@ -1048,6 +1048,163 @@ func (*MetricsChunk_Otlp) isMetricsChunk_Chunk() {}
 
 func (*MetricsChunk_Dropped) isMetricsChunk_Chunk() {}
 
+type MetricSeriesRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Ref names the record; required.
+	Ref string `protobuf:"bytes,1,opt,name=ref,proto3" json:"ref,omitempty"`
+	// The window: end now, start an hour before, unless said otherwise. A
+	// backend may round it to whole days.
+	StartUnixNano int64 `protobuf:"varint,2,opt,name=start_unix_nano,json=startUnixNano,proto3" json:"start_unix_nano,omitempty"`
+	EndUnixNano   int64 `protobuf:"varint,3,opt,name=end_unix_nano,json=endUnixNano,proto3" json:"end_unix_nano,omitempty"`
+	// By are the labels to tell series apart by; empty means the metric's
+	// name, "__name__", alone.
+	By []string `protobuf:"bytes,4,rep,name=by,proto3" json:"by,omitempty"`
+	// Labels narrow the series to those whose label equals the value — one
+	// machine, one container. A backend refuses a search over too many
+	// series (VictoriaMetrics: -search.maxSeries, 30000 by default); this
+	// is how a large record is read in parts.
+	Labels map[string]string `protobuf:"bytes,5,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Limit caps the groups in the answer: 10000 when zero, at most 50000.
+	Limit         int32 `protobuf:"varint,6,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MetricSeriesRequest) Reset() {
+	*x = MetricSeriesRequest{}
+	mi := &file_proto_management_v1_observe_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MetricSeriesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MetricSeriesRequest) ProtoMessage() {}
+
+func (x *MetricSeriesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_management_v1_observe_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MetricSeriesRequest.ProtoReflect.Descriptor instead.
+func (*MetricSeriesRequest) Descriptor() ([]byte, []int) {
+	return file_proto_management_v1_observe_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *MetricSeriesRequest) GetRef() string {
+	if x != nil {
+		return x.Ref
+	}
+	return ""
+}
+
+func (x *MetricSeriesRequest) GetStartUnixNano() int64 {
+	if x != nil {
+		return x.StartUnixNano
+	}
+	return 0
+}
+
+func (x *MetricSeriesRequest) GetEndUnixNano() int64 {
+	if x != nil {
+		return x.EndUnixNano
+	}
+	return 0
+}
+
+func (x *MetricSeriesRequest) GetBy() []string {
+	if x != nil {
+		return x.By
+	}
+	return nil
+}
+
+func (x *MetricSeriesRequest) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+func (x *MetricSeriesRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type MetricSeriesResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// By are the labels the values below are of, in order.
+	By []string `protobuf:"bytes,1,rep,name=by,proto3" json:"by,omitempty"`
+	// Groups are sorted by their values.
+	Groups []*MetricSeriesResponse_Group `protobuf:"bytes,2,rep,name=groups,proto3" json:"groups,omitempty"`
+	// Truncated: there was more than the answer holds.
+	Truncated     bool `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MetricSeriesResponse) Reset() {
+	*x = MetricSeriesResponse{}
+	mi := &file_proto_management_v1_observe_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MetricSeriesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MetricSeriesResponse) ProtoMessage() {}
+
+func (x *MetricSeriesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_management_v1_observe_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MetricSeriesResponse.ProtoReflect.Descriptor instead.
+func (*MetricSeriesResponse) Descriptor() ([]byte, []int) {
+	return file_proto_management_v1_observe_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *MetricSeriesResponse) GetBy() []string {
+	if x != nil {
+		return x.By
+	}
+	return nil
+}
+
+func (x *MetricSeriesResponse) GetGroups() []*MetricSeriesResponse_Group {
+	if x != nil {
+		return x.Groups
+	}
+	return nil
+}
+
+func (x *MetricSeriesResponse) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
 type TraceRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Ref   string                 `protobuf:"bytes,1,opt,name=ref,proto3" json:"ref,omitempty"`
@@ -1065,7 +1222,7 @@ type TraceRequest struct {
 
 func (x *TraceRequest) Reset() {
 	*x = TraceRequest{}
-	mi := &file_proto_management_v1_observe_proto_msgTypes[12]
+	mi := &file_proto_management_v1_observe_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1077,7 +1234,7 @@ func (x *TraceRequest) String() string {
 func (*TraceRequest) ProtoMessage() {}
 
 func (x *TraceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_management_v1_observe_proto_msgTypes[12]
+	mi := &file_proto_management_v1_observe_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1090,7 +1247,7 @@ func (x *TraceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceRequest.ProtoReflect.Descriptor instead.
 func (*TraceRequest) Descriptor() ([]byte, []int) {
-	return file_proto_management_v1_observe_proto_rawDescGZIP(), []int{12}
+	return file_proto_management_v1_observe_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TraceRequest) GetRef() string {
@@ -1135,7 +1292,7 @@ type TraceChunk struct {
 
 func (x *TraceChunk) Reset() {
 	*x = TraceChunk{}
-	mi := &file_proto_management_v1_observe_proto_msgTypes[13]
+	mi := &file_proto_management_v1_observe_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1147,7 +1304,7 @@ func (x *TraceChunk) String() string {
 func (*TraceChunk) ProtoMessage() {}
 
 func (x *TraceChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_management_v1_observe_proto_msgTypes[13]
+	mi := &file_proto_management_v1_observe_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1160,7 +1317,7 @@ func (x *TraceChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceChunk.ProtoReflect.Descriptor instead.
 func (*TraceChunk) Descriptor() ([]byte, []int) {
-	return file_proto_management_v1_observe_proto_rawDescGZIP(), []int{13}
+	return file_proto_management_v1_observe_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *TraceChunk) GetChunk() isTraceChunk_Chunk {
@@ -1232,7 +1389,7 @@ type LogFacetsResponse_Value struct {
 
 func (x *LogFacetsResponse_Value) Reset() {
 	*x = LogFacetsResponse_Value{}
-	mi := &file_proto_management_v1_observe_proto_msgTypes[14]
+	mi := &file_proto_management_v1_observe_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1244,7 +1401,7 @@ func (x *LogFacetsResponse_Value) String() string {
 func (*LogFacetsResponse_Value) ProtoMessage() {}
 
 func (x *LogFacetsResponse_Value) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_management_v1_observe_proto_msgTypes[14]
+	mi := &file_proto_management_v1_observe_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1284,7 +1441,7 @@ type LogFacetsResponse_Facet struct {
 
 func (x *LogFacetsResponse_Facet) Reset() {
 	*x = LogFacetsResponse_Facet{}
-	mi := &file_proto_management_v1_observe_proto_msgTypes[15]
+	mi := &file_proto_management_v1_observe_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1296,7 +1453,7 @@ func (x *LogFacetsResponse_Facet) String() string {
 func (*LogFacetsResponse_Facet) ProtoMessage() {}
 
 func (x *LogFacetsResponse_Facet) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_management_v1_observe_proto_msgTypes[15]
+	mi := &file_proto_management_v1_observe_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1324,6 +1481,61 @@ func (x *LogFacetsResponse_Facet) GetValues() []*LogFacetsResponse_Value {
 		return x.Values
 	}
 	return nil
+}
+
+type MetricSeriesResponse_Group struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Values are the group's label values in the order of by; empty for a
+	// label its series do not have.
+	Values []string `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
+	// Series is how many series the group has.
+	Series        int64 `protobuf:"varint,2,opt,name=series,proto3" json:"series,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MetricSeriesResponse_Group) Reset() {
+	*x = MetricSeriesResponse_Group{}
+	mi := &file_proto_management_v1_observe_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MetricSeriesResponse_Group) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MetricSeriesResponse_Group) ProtoMessage() {}
+
+func (x *MetricSeriesResponse_Group) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_management_v1_observe_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MetricSeriesResponse_Group.ProtoReflect.Descriptor instead.
+func (*MetricSeriesResponse_Group) Descriptor() ([]byte, []int) {
+	return file_proto_management_v1_observe_proto_rawDescGZIP(), []int{13, 0}
+}
+
+func (x *MetricSeriesResponse_Group) GetValues() []string {
+	if x != nil {
+		return x.Values
+	}
+	return nil
+}
+
+func (x *MetricSeriesResponse_Group) GetSeries() int64 {
+	if x != nil {
+		return x.Series
+	}
+	return 0
 }
 
 var File_proto_management_v1_observe_proto protoreflect.FileDescriptor
@@ -1418,7 +1630,24 @@ const file_proto_management_v1_observe_proto_rawDesc = "" +
 	"\bsnapshot\x18\x01 \x01(\fH\x00R\bsnapshot\x12\x14\n" +
 	"\x04otlp\x18\x02 \x01(\fH\x00R\x04otlp\x12\x1a\n" +
 	"\adropped\x18\x03 \x01(\x03H\x00R\adroppedB\a\n" +
-	"\x05chunk\"d\n" +
+	"\x05chunk\"\xa5\x02\n" +
+	"\x13MetricSeriesRequest\x12\x10\n" +
+	"\x03ref\x18\x01 \x01(\tR\x03ref\x12&\n" +
+	"\x0fstart_unix_nano\x18\x02 \x01(\x03R\rstartUnixNano\x12\"\n" +
+	"\rend_unix_nano\x18\x03 \x01(\x03R\vendUnixNano\x12\x0e\n" +
+	"\x02by\x18\x04 \x03(\tR\x02by\x12O\n" +
+	"\x06labels\x18\x05 \x03(\v27.graphene.management.v1.MetricSeriesRequest.LabelsEntryR\x06labels\x12\x14\n" +
+	"\x05limit\x18\x06 \x01(\x05R\x05limit\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc9\x01\n" +
+	"\x14MetricSeriesResponse\x12\x0e\n" +
+	"\x02by\x18\x01 \x03(\tR\x02by\x12J\n" +
+	"\x06groups\x18\x02 \x03(\v22.graphene.management.v1.MetricSeriesResponse.GroupR\x06groups\x12\x1c\n" +
+	"\ttruncated\x18\x03 \x01(\bR\ttruncated\x1a7\n" +
+	"\x05Group\x12\x16\n" +
+	"\x06values\x18\x01 \x03(\tR\x06values\x12\x16\n" +
+	"\x06series\x18\x02 \x01(\x03R\x06series\"d\n" +
 	"\fTraceRequest\x12\x10\n" +
 	"\x03ref\x18\x01 \x01(\tR\x03ref\x12\x16\n" +
 	"\x06follow\x18\x02 \x01(\bR\x06follow\x12\x14\n" +
@@ -1429,14 +1658,15 @@ const file_proto_management_v1_observe_proto_rawDesc = "" +
 	"\bsnapshot\x18\x01 \x01(\fH\x00R\bsnapshot\x12\x14\n" +
 	"\x04otlp\x18\x02 \x01(\fH\x00R\x04otlp\x12\x1a\n" +
 	"\adropped\x18\x03 \x01(\x03H\x00R\adroppedB\a\n" +
-	"\x05chunk2\xa5\x04\n" +
+	"\x05chunk2\x90\x05\n" +
 	"\n" +
 	"ObserveAPI\x12b\n" +
 	"\x05State\x12+.graphene.management.v1.ObserveStateRequest\x1a,.graphene.management.v1.ObserveStateResponse\x12P\n" +
 	"\x06Events\x12%.graphene.management.v1.EventsRequest\x1a\x1d.graphene.management.v1.Event0\x01\x12O\n" +
 	"\x04Logs\x12#.graphene.management.v1.LogsRequest\x1a .graphene.management.v1.LogChunk0\x01\x12`\n" +
 	"\tLogFacets\x12(.graphene.management.v1.LogFacetsRequest\x1a).graphene.management.v1.LogFacetsResponse\x12Y\n" +
-	"\aMetrics\x12&.graphene.management.v1.MetricsRequest\x1a$.graphene.management.v1.MetricsChunk0\x01\x12S\n" +
+	"\aMetrics\x12&.graphene.management.v1.MetricsRequest\x1a$.graphene.management.v1.MetricsChunk0\x01\x12i\n" +
+	"\fMetricSeries\x12+.graphene.management.v1.MetricSeriesRequest\x1a,.graphene.management.v1.MetricSeriesResponse\x12S\n" +
 	"\x05Trace\x12$.graphene.management.v1.TraceRequest\x1a\".graphene.management.v1.TraceChunk0\x01BFZDgithub.com/graphene-ci/graphene/pkg/proto/management/v1;managementv1b\x06proto3"
 
 var (
@@ -1451,52 +1681,60 @@ func file_proto_management_v1_observe_proto_rawDescGZIP() []byte {
 	return file_proto_management_v1_observe_proto_rawDescData
 }
 
-var file_proto_management_v1_observe_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_proto_management_v1_observe_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_proto_management_v1_observe_proto_goTypes = []any{
-	(*ObserveStateRequest)(nil),     // 0: graphene.management.v1.ObserveStateRequest
-	(*ObserveStateResponse)(nil),    // 1: graphene.management.v1.ObserveStateResponse
-	(*EventsRequest)(nil),           // 2: graphene.management.v1.EventsRequest
-	(*Event)(nil),                   // 3: graphene.management.v1.Event
-	(*LogsRequest)(nil),             // 4: graphene.management.v1.LogsRequest
-	(*LogPage)(nil),                 // 5: graphene.management.v1.LogPage
-	(*LogFacetsRequest)(nil),        // 6: graphene.management.v1.LogFacetsRequest
-	(*LogFacetsResponse)(nil),       // 7: graphene.management.v1.LogFacetsResponse
-	(*LogRecord)(nil),               // 8: graphene.management.v1.LogRecord
-	(*LogChunk)(nil),                // 9: graphene.management.v1.LogChunk
-	(*MetricsRequest)(nil),          // 10: graphene.management.v1.MetricsRequest
-	(*MetricsChunk)(nil),            // 11: graphene.management.v1.MetricsChunk
-	(*TraceRequest)(nil),            // 12: graphene.management.v1.TraceRequest
-	(*TraceChunk)(nil),              // 13: graphene.management.v1.TraceChunk
-	(*LogFacetsResponse_Value)(nil), // 14: graphene.management.v1.LogFacetsResponse.Value
-	(*LogFacetsResponse_Facet)(nil), // 15: graphene.management.v1.LogFacetsResponse.Facet
-	nil,                             // 16: graphene.management.v1.LogRecord.AttributesEntry
-	(*Resource)(nil),                // 17: graphene.management.v1.Resource
+	(*ObserveStateRequest)(nil),        // 0: graphene.management.v1.ObserveStateRequest
+	(*ObserveStateResponse)(nil),       // 1: graphene.management.v1.ObserveStateResponse
+	(*EventsRequest)(nil),              // 2: graphene.management.v1.EventsRequest
+	(*Event)(nil),                      // 3: graphene.management.v1.Event
+	(*LogsRequest)(nil),                // 4: graphene.management.v1.LogsRequest
+	(*LogPage)(nil),                    // 5: graphene.management.v1.LogPage
+	(*LogFacetsRequest)(nil),           // 6: graphene.management.v1.LogFacetsRequest
+	(*LogFacetsResponse)(nil),          // 7: graphene.management.v1.LogFacetsResponse
+	(*LogRecord)(nil),                  // 8: graphene.management.v1.LogRecord
+	(*LogChunk)(nil),                   // 9: graphene.management.v1.LogChunk
+	(*MetricsRequest)(nil),             // 10: graphene.management.v1.MetricsRequest
+	(*MetricsChunk)(nil),               // 11: graphene.management.v1.MetricsChunk
+	(*MetricSeriesRequest)(nil),        // 12: graphene.management.v1.MetricSeriesRequest
+	(*MetricSeriesResponse)(nil),       // 13: graphene.management.v1.MetricSeriesResponse
+	(*TraceRequest)(nil),               // 14: graphene.management.v1.TraceRequest
+	(*TraceChunk)(nil),                 // 15: graphene.management.v1.TraceChunk
+	(*LogFacetsResponse_Value)(nil),    // 16: graphene.management.v1.LogFacetsResponse.Value
+	(*LogFacetsResponse_Facet)(nil),    // 17: graphene.management.v1.LogFacetsResponse.Facet
+	nil,                                // 18: graphene.management.v1.LogRecord.AttributesEntry
+	nil,                                // 19: graphene.management.v1.MetricSeriesRequest.LabelsEntry
+	(*MetricSeriesResponse_Group)(nil), // 20: graphene.management.v1.MetricSeriesResponse.Group
+	(*Resource)(nil),                   // 21: graphene.management.v1.Resource
 }
 var file_proto_management_v1_observe_proto_depIdxs = []int32{
-	17, // 0: graphene.management.v1.ObserveStateResponse.resource:type_name -> graphene.management.v1.Resource
+	21, // 0: graphene.management.v1.ObserveStateResponse.resource:type_name -> graphene.management.v1.Resource
 	4,  // 1: graphene.management.v1.LogFacetsRequest.selection:type_name -> graphene.management.v1.LogsRequest
-	15, // 2: graphene.management.v1.LogFacetsResponse.facets:type_name -> graphene.management.v1.LogFacetsResponse.Facet
-	16, // 3: graphene.management.v1.LogRecord.attributes:type_name -> graphene.management.v1.LogRecord.AttributesEntry
+	17, // 2: graphene.management.v1.LogFacetsResponse.facets:type_name -> graphene.management.v1.LogFacetsResponse.Facet
+	18, // 3: graphene.management.v1.LogRecord.attributes:type_name -> graphene.management.v1.LogRecord.AttributesEntry
 	8,  // 4: graphene.management.v1.LogChunk.record:type_name -> graphene.management.v1.LogRecord
 	5,  // 5: graphene.management.v1.LogChunk.page:type_name -> graphene.management.v1.LogPage
-	14, // 6: graphene.management.v1.LogFacetsResponse.Facet.values:type_name -> graphene.management.v1.LogFacetsResponse.Value
-	0,  // 7: graphene.management.v1.ObserveAPI.State:input_type -> graphene.management.v1.ObserveStateRequest
-	2,  // 8: graphene.management.v1.ObserveAPI.Events:input_type -> graphene.management.v1.EventsRequest
-	4,  // 9: graphene.management.v1.ObserveAPI.Logs:input_type -> graphene.management.v1.LogsRequest
-	6,  // 10: graphene.management.v1.ObserveAPI.LogFacets:input_type -> graphene.management.v1.LogFacetsRequest
-	10, // 11: graphene.management.v1.ObserveAPI.Metrics:input_type -> graphene.management.v1.MetricsRequest
-	12, // 12: graphene.management.v1.ObserveAPI.Trace:input_type -> graphene.management.v1.TraceRequest
-	1,  // 13: graphene.management.v1.ObserveAPI.State:output_type -> graphene.management.v1.ObserveStateResponse
-	3,  // 14: graphene.management.v1.ObserveAPI.Events:output_type -> graphene.management.v1.Event
-	9,  // 15: graphene.management.v1.ObserveAPI.Logs:output_type -> graphene.management.v1.LogChunk
-	7,  // 16: graphene.management.v1.ObserveAPI.LogFacets:output_type -> graphene.management.v1.LogFacetsResponse
-	11, // 17: graphene.management.v1.ObserveAPI.Metrics:output_type -> graphene.management.v1.MetricsChunk
-	13, // 18: graphene.management.v1.ObserveAPI.Trace:output_type -> graphene.management.v1.TraceChunk
-	13, // [13:19] is the sub-list for method output_type
-	7,  // [7:13] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	19, // 6: graphene.management.v1.MetricSeriesRequest.labels:type_name -> graphene.management.v1.MetricSeriesRequest.LabelsEntry
+	20, // 7: graphene.management.v1.MetricSeriesResponse.groups:type_name -> graphene.management.v1.MetricSeriesResponse.Group
+	16, // 8: graphene.management.v1.LogFacetsResponse.Facet.values:type_name -> graphene.management.v1.LogFacetsResponse.Value
+	0,  // 9: graphene.management.v1.ObserveAPI.State:input_type -> graphene.management.v1.ObserveStateRequest
+	2,  // 10: graphene.management.v1.ObserveAPI.Events:input_type -> graphene.management.v1.EventsRequest
+	4,  // 11: graphene.management.v1.ObserveAPI.Logs:input_type -> graphene.management.v1.LogsRequest
+	6,  // 12: graphene.management.v1.ObserveAPI.LogFacets:input_type -> graphene.management.v1.LogFacetsRequest
+	10, // 13: graphene.management.v1.ObserveAPI.Metrics:input_type -> graphene.management.v1.MetricsRequest
+	12, // 14: graphene.management.v1.ObserveAPI.MetricSeries:input_type -> graphene.management.v1.MetricSeriesRequest
+	14, // 15: graphene.management.v1.ObserveAPI.Trace:input_type -> graphene.management.v1.TraceRequest
+	1,  // 16: graphene.management.v1.ObserveAPI.State:output_type -> graphene.management.v1.ObserveStateResponse
+	3,  // 17: graphene.management.v1.ObserveAPI.Events:output_type -> graphene.management.v1.Event
+	9,  // 18: graphene.management.v1.ObserveAPI.Logs:output_type -> graphene.management.v1.LogChunk
+	7,  // 19: graphene.management.v1.ObserveAPI.LogFacets:output_type -> graphene.management.v1.LogFacetsResponse
+	11, // 20: graphene.management.v1.ObserveAPI.Metrics:output_type -> graphene.management.v1.MetricsChunk
+	13, // 21: graphene.management.v1.ObserveAPI.MetricSeries:output_type -> graphene.management.v1.MetricSeriesResponse
+	15, // 22: graphene.management.v1.ObserveAPI.Trace:output_type -> graphene.management.v1.TraceChunk
+	16, // [16:23] is the sub-list for method output_type
+	9,  // [9:16] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_proto_management_v1_observe_proto_init() }
@@ -1515,7 +1753,7 @@ func file_proto_management_v1_observe_proto_init() {
 		(*MetricsChunk_Otlp)(nil),
 		(*MetricsChunk_Dropped)(nil),
 	}
-	file_proto_management_v1_observe_proto_msgTypes[13].OneofWrappers = []any{
+	file_proto_management_v1_observe_proto_msgTypes[15].OneofWrappers = []any{
 		(*TraceChunk_Snapshot)(nil),
 		(*TraceChunk_Otlp)(nil),
 		(*TraceChunk_Dropped)(nil),
@@ -1526,7 +1764,7 @@ func file_proto_management_v1_observe_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_management_v1_observe_proto_rawDesc), len(file_proto_management_v1_observe_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   17,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

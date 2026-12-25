@@ -54,7 +54,10 @@ func (p *PromQL) Series(ctx context.Context, sel Selector, q MetricsQuery) (json
 
 // matchers are the record's selectors — one per axis, in every label
 // spelling the store may hold.
-func (p *PromQL) matchers(sel Selector) []string {
+func (p *PromQL) matchers(sel Selector) []string { return p.scopeMatchers(sel, nil) }
+
+// scopeMatchers are matchers narrowed further by the caller's own labels.
+func (p *PromQL) scopeMatchers(sel Selector, narrow map[string]string) []string {
 	spellings := []*PromQL{p}
 	if !p.DotsToUnderscores {
 		// A store can contain UTF-8 labels from Graphene and normalized
@@ -66,9 +69,18 @@ func (p *PromQL) matchers(sel Selector) []string {
 	}
 	var out []string
 	for _, sp := range spellings {
-		out = append(out, fmt.Sprintf("{%s=%q,%s=%q}", sp.label("graphene.namespace"), sel.Namespace, sp.label(sel.Attribute), sel.Value))
+		extra := ""
+		for _, name := range sortedKeys(narrow) {
+			// Always quoted: the name is the caller's.
+			key := name
+			if sp.DotsToUnderscores {
+				key = strings.ReplaceAll(name, ".", "_")
+			}
+			extra += fmt.Sprintf(",%q=%q", key, narrow[name])
+		}
+		out = append(out, fmt.Sprintf("{%s=%q,%s=%q%s}", sp.label("graphene.namespace"), sel.Namespace, sp.label(sel.Attribute), sel.Value, extra))
 		if sel.AltAttribute != "" {
-			out = append(out, fmt.Sprintf("{%s=%q,%s=%q}", sp.label("graphene.namespace"), sel.Namespace, sp.label(sel.AltAttribute), sel.AltValue))
+			out = append(out, fmt.Sprintf("{%s=%q,%s=%q%s}", sp.label("graphene.namespace"), sel.Namespace, sp.label(sel.AltAttribute), sel.AltValue, extra))
 		}
 	}
 	return out

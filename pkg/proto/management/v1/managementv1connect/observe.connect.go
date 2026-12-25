@@ -51,6 +51,8 @@ const (
 	ObserveAPILogFacetsProcedure = "/graphene.management.v1.ObserveAPI/LogFacets"
 	// ObserveAPIMetricsProcedure is the fully-qualified name of the ObserveAPI's Metrics RPC.
 	ObserveAPIMetricsProcedure = "/graphene.management.v1.ObserveAPI/Metrics"
+	// ObserveAPIMetricSeriesProcedure is the fully-qualified name of the ObserveAPI's MetricSeries RPC.
+	ObserveAPIMetricSeriesProcedure = "/graphene.management.v1.ObserveAPI/MetricSeries"
 	// ObserveAPITraceProcedure is the fully-qualified name of the ObserveAPI's Trace RPC.
 	ObserveAPITraceProcedure = "/graphene.management.v1.ObserveAPI/Trace"
 )
@@ -71,6 +73,10 @@ type ObserveAPIClient interface {
 	// Metrics is dimension 4: one snapshot chunk (the backend's PromQL
 	// range JSON), then — with follow — live OTLP metric chunks.
 	Metrics(context.Context, *connect.Request[v1.MetricsRequest]) (*connect.ServerStreamForClient[v1.MetricsChunk], error)
+	// MetricSeries lists which metric series a record has — the label sets,
+	// no samples: the backend answers it from its index, where a PromQL
+	// query over the same window reads every point.
+	MetricSeries(context.Context, *connect.Request[v1.MetricSeriesRequest]) (*connect.Response[v1.MetricSeriesResponse], error)
 	// Trace is dimension 5: one snapshot chunk (Jaeger JSON), then —
 	// with follow — live OTLP span chunks.
 	Trace(context.Context, *connect.Request[v1.TraceRequest]) (*connect.ServerStreamForClient[v1.TraceChunk], error)
@@ -117,6 +123,12 @@ func NewObserveAPIClient(httpClient connect.HTTPClient, baseURL string, opts ...
 			connect.WithSchema(observeAPIMethods.ByName("Metrics")),
 			connect.WithClientOptions(opts...),
 		),
+		metricSeries: connect.NewClient[v1.MetricSeriesRequest, v1.MetricSeriesResponse](
+			httpClient,
+			baseURL+ObserveAPIMetricSeriesProcedure,
+			connect.WithSchema(observeAPIMethods.ByName("MetricSeries")),
+			connect.WithClientOptions(opts...),
+		),
 		trace: connect.NewClient[v1.TraceRequest, v1.TraceChunk](
 			httpClient,
 			baseURL+ObserveAPITraceProcedure,
@@ -128,12 +140,13 @@ func NewObserveAPIClient(httpClient connect.HTTPClient, baseURL string, opts ...
 
 // observeAPIClient implements ObserveAPIClient.
 type observeAPIClient struct {
-	state     *connect.Client[v1.ObserveStateRequest, v1.ObserveStateResponse]
-	events    *connect.Client[v1.EventsRequest, v1.Event]
-	logs      *connect.Client[v1.LogsRequest, v1.LogChunk]
-	logFacets *connect.Client[v1.LogFacetsRequest, v1.LogFacetsResponse]
-	metrics   *connect.Client[v1.MetricsRequest, v1.MetricsChunk]
-	trace     *connect.Client[v1.TraceRequest, v1.TraceChunk]
+	state        *connect.Client[v1.ObserveStateRequest, v1.ObserveStateResponse]
+	events       *connect.Client[v1.EventsRequest, v1.Event]
+	logs         *connect.Client[v1.LogsRequest, v1.LogChunk]
+	logFacets    *connect.Client[v1.LogFacetsRequest, v1.LogFacetsResponse]
+	metrics      *connect.Client[v1.MetricsRequest, v1.MetricsChunk]
+	metricSeries *connect.Client[v1.MetricSeriesRequest, v1.MetricSeriesResponse]
+	trace        *connect.Client[v1.TraceRequest, v1.TraceChunk]
 }
 
 // State calls graphene.management.v1.ObserveAPI.State.
@@ -161,6 +174,11 @@ func (c *observeAPIClient) Metrics(ctx context.Context, req *connect.Request[v1.
 	return c.metrics.CallServerStream(ctx, req)
 }
 
+// MetricSeries calls graphene.management.v1.ObserveAPI.MetricSeries.
+func (c *observeAPIClient) MetricSeries(ctx context.Context, req *connect.Request[v1.MetricSeriesRequest]) (*connect.Response[v1.MetricSeriesResponse], error) {
+	return c.metricSeries.CallUnary(ctx, req)
+}
+
 // Trace calls graphene.management.v1.ObserveAPI.Trace.
 func (c *observeAPIClient) Trace(ctx context.Context, req *connect.Request[v1.TraceRequest]) (*connect.ServerStreamForClient[v1.TraceChunk], error) {
 	return c.trace.CallServerStream(ctx, req)
@@ -182,6 +200,10 @@ type ObserveAPIHandler interface {
 	// Metrics is dimension 4: one snapshot chunk (the backend's PromQL
 	// range JSON), then — with follow — live OTLP metric chunks.
 	Metrics(context.Context, *connect.Request[v1.MetricsRequest], *connect.ServerStream[v1.MetricsChunk]) error
+	// MetricSeries lists which metric series a record has — the label sets,
+	// no samples: the backend answers it from its index, where a PromQL
+	// query over the same window reads every point.
+	MetricSeries(context.Context, *connect.Request[v1.MetricSeriesRequest]) (*connect.Response[v1.MetricSeriesResponse], error)
 	// Trace is dimension 5: one snapshot chunk (Jaeger JSON), then —
 	// with follow — live OTLP span chunks.
 	Trace(context.Context, *connect.Request[v1.TraceRequest], *connect.ServerStream[v1.TraceChunk]) error
@@ -224,6 +246,12 @@ func NewObserveAPIHandler(svc ObserveAPIHandler, opts ...connect.HandlerOption) 
 		connect.WithSchema(observeAPIMethods.ByName("Metrics")),
 		connect.WithHandlerOptions(opts...),
 	)
+	observeAPIMetricSeriesHandler := connect.NewUnaryHandler(
+		ObserveAPIMetricSeriesProcedure,
+		svc.MetricSeries,
+		connect.WithSchema(observeAPIMethods.ByName("MetricSeries")),
+		connect.WithHandlerOptions(opts...),
+	)
 	observeAPITraceHandler := connect.NewServerStreamHandler(
 		ObserveAPITraceProcedure,
 		svc.Trace,
@@ -242,6 +270,8 @@ func NewObserveAPIHandler(svc ObserveAPIHandler, opts ...connect.HandlerOption) 
 			observeAPILogFacetsHandler.ServeHTTP(w, r)
 		case ObserveAPIMetricsProcedure:
 			observeAPIMetricsHandler.ServeHTTP(w, r)
+		case ObserveAPIMetricSeriesProcedure:
+			observeAPIMetricSeriesHandler.ServeHTTP(w, r)
 		case ObserveAPITraceProcedure:
 			observeAPITraceHandler.ServeHTTP(w, r)
 		default:
@@ -271,6 +301,10 @@ func (UnimplementedObserveAPIHandler) LogFacets(context.Context, *connect.Reques
 
 func (UnimplementedObserveAPIHandler) Metrics(context.Context, *connect.Request[v1.MetricsRequest], *connect.ServerStream[v1.MetricsChunk]) error {
 	return connect.NewError(connect.CodeUnimplemented, errors.New("graphene.management.v1.ObserveAPI.Metrics is not implemented"))
+}
+
+func (UnimplementedObserveAPIHandler) MetricSeries(context.Context, *connect.Request[v1.MetricSeriesRequest]) (*connect.Response[v1.MetricSeriesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("graphene.management.v1.ObserveAPI.MetricSeries is not implemented"))
 }
 
 func (UnimplementedObserveAPIHandler) Trace(context.Context, *connect.Request[v1.TraceRequest], *connect.ServerStream[v1.TraceChunk]) error {
