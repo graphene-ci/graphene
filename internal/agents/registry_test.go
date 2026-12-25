@@ -13,6 +13,7 @@ import (
 	agentpb "github.com/graphene-ci/agent/pkg/proto/agent/v1"
 	"github.com/graphene-ci/graphene/internal/auth"
 	agentflow "github.com/graphene-ci/pipeline/pkg/flow/agent"
+	"github.com/graphene-ci/pipeline/pkg/id"
 	"google.golang.org/grpc"
 )
 
@@ -210,5 +211,21 @@ func TestDecommissionCommand(t *testing.T) {
 				t.Fatalf("err = %v, want refusal %q", err, refusal)
 			}
 		})
+	}
+}
+
+// The ack names the labels of the very record the agent embodies.
+func TestHelloAckNamesTheRecordsLabels(t *testing.T) {
+	registry := New(time.Second, xlog.New(xlog.NopCore{}))
+	registry.SetRecordLabels(func(namespace string, agentId id.AgentId) map[string]string {
+		return map[string]string{"of": namespace + "/" + string(agentId)}
+	})
+	ctx, cancel := context.WithCancel(auth.WithPrincipal(context.Background(), auth.Principal{Role: auth.RoleAgent, Namespace: "test", AgentId: "machine-1"}))
+	defer cancel()
+	s := &testAgentStream{ctx: ctx, in: make(chan *agentpb.SessionRequest, 1), out: make(chan *agentpb.SessionResponse, 1)}
+	go func() { _ = registry.Session(s) }()
+	s.in <- &agentpb.SessionRequest{Body: &agentpb.SessionRequest_Hello{Hello: &agentpb.Hello{AgentId: "machine-1"}}}
+	if got := receive(t, s.out).GetHelloAck().GetLabels()["of"]; got != "test/machine-1" {
+		t.Fatalf("labels of %q, want test/machine-1", got)
 	}
 }

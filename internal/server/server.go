@@ -290,6 +290,20 @@ func Run(ctx context.Context, cfg config.Config, log *xlog.Logger) error {
 		}
 		return b.Worker.AgentExists(stop.Context(), agentId)
 	})
+	// The agent marks the telemetry it ships itself with its record's
+	// labels. A failed read costs the labels of one session, not the
+	// session.
+	registry.SetRecordLabels(func(namespace string, agentId id.AgentId) map[string]string {
+		b, err := bundles.Get(namespace)
+		if err != nil {
+			return nil
+		}
+		labels, err := b.Worker.AgentLabels(stop.Context(), agentId)
+		if err != nil {
+			log.Warn("agent session without its record's labels", xlog.String("namespace", namespace), xlog.Any("agent", agentId), xlog.Err(err))
+		}
+		return labels
+	})
 	// A run's token outlives its deadline while the run holds anything:
 	// it is open, or records it made are alive and its workers serve
 	// them. The run is looked up in the namespace the token acts in:

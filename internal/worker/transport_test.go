@@ -9,7 +9,7 @@ import (
 func TestMachineExecutorTransport(t *testing.T) {
 	for _, tls := range []bool{false, true} {
 		w := &Worker{deps: Deps{External: "public:443", ExternalTLS: tls, RunToken: "test-token"}}
-		spec, err := w.containerSpec("agent", "run", "image")
+		spec, err := w.containerSpec("agent", "run", "image", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -26,7 +26,7 @@ func TestMachineExecutorMintsRunToken(t *testing.T) {
 		}
 		return "minted"
 	}}}
-	spec, err := w.containerSpec("agent1", "run1", "image")
+	spec, err := w.containerSpec("agent1", "run1", "image", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,9 +38,29 @@ func TestMachineExecutorMintsRunToken(t *testing.T) {
 func TestMachineExecutorRejectsMissingIdentity(t *testing.T) {
 	for _, mint := range []func(string, string) string{nil, func(string, string) string { return "" }} {
 		w := &Worker{deps: Deps{MintRunToken: mint}}
-		spec, err := w.containerSpec("agent", "run", "image")
+		spec, err := w.containerSpec("agent", "run", "image", nil)
 		if err == nil || spec != nil {
 			t.Fatal("executor without credentials was accepted")
 		}
+	}
+}
+
+// The machine's labels reach its executor, the system's own do not; a
+// machine without labels gets no variable.
+func TestMachineExecutorGetsItsLabels(t *testing.T) {
+	w := &Worker{deps: Deps{RunToken: "test-token"}}
+	spec, err := w.containerSpec("agent", "run", "image", map[string]string{"role": "db", wire.LabelRun: "r-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := spec.Env[wire.EnvAgentLabels]; got != `{"role":"db"}` {
+		t.Fatalf("labels = %q", got)
+	}
+	spec, err = w.containerSpec("agent", "run", "image", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := spec.Env[wire.EnvAgentLabels]; ok {
+		t.Fatalf("no labels, yet %q", got)
 	}
 }

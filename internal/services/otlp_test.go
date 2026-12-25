@@ -81,7 +81,7 @@ func TestOTLPPutsTheCorrelationOnEverySpan(t *testing.T) {
 	req := &coltracepb.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{
 		Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{
 			strKV("service.name", "trino"), strKV("graphene.run", "r-1"), strKV("graphene.agent", "engine-1"),
-			strKV("graphene.role", "workload"),
+			strKV("graphene.role", "workload"), strKV("graphene.label.role", "db"),
 		}},
 		ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{
 			{Name: "query"},
@@ -110,7 +110,7 @@ func TestOTLPPutsTheCorrelationOnEverySpan(t *testing.T) {
 		span int
 		want map[string]string
 	}{
-		{0, map[string]string{"graphene.run": "r-1", "graphene.agent": "engine-1", "graphene.namespace": "t-tenant"}},
+		{0, map[string]string{"graphene.run": "r-1", "graphene.agent": "engine-1", "graphene.label.role": "db", "graphene.namespace": "t-tenant"}},
 		{1, map[string]string{"graphene.run": "r-1", "graphene.agent": "own", "graphene.namespace": "t-tenant"}},
 	} {
 		have := attrs(spans[c.span])

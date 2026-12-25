@@ -22,6 +22,8 @@ import (
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/graphene-ci/pipeline/pkg/wire"
+
 	"github.com/graphene-ci/graphene/internal/auth"
 	"github.com/graphene-ci/graphene/internal/live"
 )
@@ -372,7 +374,7 @@ func stampMetrics(rm *metricspb.ResourceMetrics, namespace string) {
 }
 
 // spanCorrelation are the resource attributes every span of the
-// resource also carries.
+// resource also carries, next to the machine's labels.
 var spanCorrelation = []string{"graphene.namespace", "graphene.run", "graphene.agent", "graphene.role"}
 
 // stampSpans gives a trace batch the door's namespace and no other, and
@@ -386,7 +388,7 @@ func stampSpans(rs *tracepb.ResourceSpans, namespace string) {
 	rs.Resource = stampNamespace(rs.GetResource(), namespace)
 	var carried []*commonpb.KeyValue
 	for _, kv := range rs.GetResource().GetAttributes() {
-		if slices.Contains(spanCorrelation, kv.GetKey()) {
+		if slices.Contains(spanCorrelation, kv.GetKey()) || strings.HasPrefix(kv.GetKey(), wire.TelemetryLabelPrefix) {
 			carried = append(carried, kv)
 		}
 	}

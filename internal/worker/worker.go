@@ -1137,6 +1137,17 @@ func (s *Worker) AgentExists(ctx context.Context, agentId id.AgentId) bool {
 	return err == nil && desc.Phase != entity.PhaseDeleted
 }
 
+// AgentLabels are the user labels of an agent's record as they are now —
+// what the telemetry of its machine is marked with.
+func (s *Worker) AgentLabels(ctx context.Context, agentId id.AgentId) (map[string]string, error) {
+	agents := entclient.Bind(s.agentDef, s.deps.Client, wire.ServerQueue)
+	desc, err := agents.Describe(ctx, entity.ResourceID(agentId))
+	if err != nil {
+		return nil, fmt.Errorf("labels of agent %s: %w", agentId, err)
+	}
+	return wire.UserLabels(desc.Labels), nil
+}
+
 func (s *Worker) attachAgent(ctx context.Context, agentId id.AgentId, needs []wire.NeedSpec) (pipeline.AgentState, error) {
 	ctx = obs.WithEntity(ctx, "agent/"+string(agentId))
 	// An attach WAITS for a record it never creates; say so, or the
@@ -2199,7 +2210,13 @@ func (s *Worker) ensureContainer(ctx context.Context, req wire.EnsureContainerRe
 	// mid-pull and the whole run tears down over a slow registry, never
 	// over a real failure. Heartbeat while the agent makes progress; the
 	// agent's own error still surfaces when it finishes.
-	container, err := s.containerSpec(req.AgentId, req.RunId, req.Image)
+	// The executor keeps the labels it was started with, so a read that
+	// failed is worth the activity's retry, not a run without them.
+	labels, err := s.AgentLabels(ctx, req.AgentId)
+	if err != nil {
+		return err
+	}
+	container, err := s.containerSpec(req.AgentId, req.RunId, req.Image, labels)
 	if err != nil {
 		return err
 	}
@@ -2246,7 +2263,7 @@ func heartbeatUntil(ctx context.Context, done <-chan error, note string) error {
 // containerSpec renders the (machine × run) executor container of this
 // namespace — ONE shape whether the run's own path ensures it or the
 // resurrection tick brings it back.
-func (s *Worker) containerSpec(agentId id.AgentId, runId id.RunId, image string) (*agentpb.ContainerSpec, error) {
+func (s *Worker) containerSpec(agentId id.AgentId, runId id.RunId, image string, labels map[string]string) (*agentpb.ContainerSpec, error) {
 	token := ""
 	if s.deps.MintRunToken != nil {
 		token = s.deps.MintRunToken(s.deps.Namespace, string(runId))
@@ -2257,7 +2274,7 @@ func (s *Worker) containerSpec(agentId id.AgentId, runId id.RunId, image string)
 	if token == "" {
 		return nil, errors.New("machine executor has no run token and token minting is unavailable")
 	}
-	return &agentpb.ContainerSpec{
+	spec := &agentpb.ContainerSpec{
 		AgentId: string(agentId),
 		RunId:   string(runId),
 		Image:   image,
@@ -2271,7 +2288,11 @@ func (s *Worker) containerSpec(agentId id.AgentId, runId id.RunId, image string)
 			wire.EnvToken:     token,
 			wire.EnvInsecure:  strconv.FormatBool(!s.deps.ExternalTLS),
 		},
-	}, nil
+	}
+	if encoded := wire.EncodeAgentLabels(labels); encoded != "" {
+		spec.Env[wire.EnvAgentLabels] = encoded
+	}
+	return spec, nil
 }
 
 // runCleanup is the guaranteed teardown of a finished run: delete every
@@ -2489,7 +2510,13 @@ func (s *Worker) resurrectExecutors(ctx context.Context) {
 			// The same ensure the run's own path uses; an offline agent
 			// is an error here and a retry next tick — a PERMANENTLY
 			// dead machine is not resurrection's case but a burial.
-			container, err := s.containerSpec(agentId, runId, image)
+			// Its records come first: a machine whose own record is gone
+			// or cannot be read still gets its executor back, unlabelled.
+			labels, err := s.AgentLabels(ctx, agentId)
+			if err != nil {
+				s.deps.Log.Warn("executor resurrected without its machine's labels", xlog.Any("agent", agentId), xlog.Err(err))
+			}
+			container, err := s.containerSpec(agentId, runId, image, labels)
 			if err == nil {
 				err = s.deps.Registry.EnsureContainer(ctx, s.deps.Namespace, container)
 			}

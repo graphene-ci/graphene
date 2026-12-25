@@ -54,6 +54,10 @@ type Registry struct {
 	// disables the guard (a bootstrap installation with no bundles yet).
 	recordExists func(namespace string, agentId id.AgentId) bool
 
+	// recordLabels are the user labels of an agent's record, named to the
+	// agent in HelloAck for the telemetry it ships itself; nil names none.
+	recordLabels func(namespace string, agentId id.AgentId) map[string]string
+
 	// agentBinaryDigest is the sha256 of the binary the installation
 	// serves at /agent/binary. It rides HelloAck so a connecting agent
 	// whose own binary differs self-updates. Empty disables the check.
@@ -71,6 +75,11 @@ func (r *Registry) SetMinter(m *auth.Minter) { r.minter = m }
 // for an agent a pipeline has declared.
 func (r *Registry) SetRecordCheck(fn func(namespace string, agentId id.AgentId) bool) {
 	r.recordExists = fn
+}
+
+// SetRecordLabels wires where the labels of an agent's record come from.
+func (r *Registry) SetRecordLabels(fn func(namespace string, agentId id.AgentId) map[string]string) {
+	r.recordLabels = fn
 }
 
 // agentKey isolates agents per namespace: the same agent id in two
@@ -166,9 +175,11 @@ func (r *Registry) Session(stream agentpb.AgentAPI_SessionServer) error {
 	}()
 	r.log.Info("agent connected", xlog.Any("agent", agentId), xlog.String("version", hello.GetAgentVersion()))
 
-	if err := s.send(&agentpb.SessionResponse{Body: &agentpb.SessionResponse_HelloAck{
-		HelloAck: &agentpb.HelloAck{HeartbeatSeconds: r.heartbeatSeconds, AgentBinaryDigest: r.agentBinaryDigest},
-	}}); err != nil {
+	ack := &agentpb.HelloAck{HeartbeatSeconds: r.heartbeatSeconds, AgentBinaryDigest: r.agentBinaryDigest}
+	if r.recordLabels != nil {
+		ack.Labels = r.recordLabels(principal.Namespace, agentId)
+	}
+	if err := s.send(&agentpb.SessionResponse{Body: &agentpb.SessionResponse_HelloAck{HelloAck: ack}}); err != nil {
 		return err
 	}
 	// Rotation rides the live session: a minted credential is renewed
