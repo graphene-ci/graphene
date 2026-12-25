@@ -132,3 +132,16 @@ func TestVisibilityRowCarriesFlows(t *testing.T) {
 	require.True(t, row.GetFlows()[1].GetVirtual())
 	require.Equal(t, "deleted", row.GetPhase())
 }
+
+// Edges too many for the attribute ride in the memo, and the row carries
+// them all the same.
+func TestVisibilityRowCarriesFlowsOfTheMemo(t *testing.T) {
+	info := visibilityRow(t, "docker/coordinator", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, map[string]any{entdefine.SearchAttrPhase.GetName(): "deleted"})
+	require.Empty(t, resourceFromVisibility(info).GetFlows())
+	payload, err := converter.GetDefaultDataConverter().ToPayload([]string{"docker/segment-1|tcp|6000|interconnect|"})
+	require.NoError(t, err)
+	info.Memo = &commonpb.Memo{Fields: map[string]*commonpb.Payload{wire.MemoFlows: payload}}
+	row := resourceFromVisibility(info)
+	require.Len(t, row.GetFlows(), 1)
+	require.Equal(t, "docker/segment-1", row.GetFlows()[0].GetTo())
+}

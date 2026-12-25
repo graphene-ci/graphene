@@ -101,12 +101,28 @@ func TestMetricSeriesBounds(t *testing.T) {
 			}
 		})
 	}
+	// More groups than any answer holds are cut while they are read.
+	b.Reset()
+	for i := range MaxSeriesLimit + 10 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"__name__":"m%d"}`, i)
+	}
+	huge, err := seriesBackend(t, http.StatusOK, `{"data":[`+b.String()+`]}`, nil).MetricSeries(context.Background(), SelectorFor("n", "run/r"),
+		SeriesQuery{Limit: MaxSeriesLimit}.WithWindow(time.Unix(9000, 0)))
+	if err != nil || len(huge.Groups) != MaxSeriesLimit || !huge.Truncated {
+		t.Fatalf("%d groups, truncated=%v, %v", len(huge.Groups), huge.Truncated, err)
+	}
+	if err := (SeriesQuery{By: make([]string, MaxSeriesLabels+1)}).Validate(); err == nil {
+		t.Fatal("any number of labels to group by was accepted")
+	}
 	n := 0
 	if read, err := eachSeries(strings.NewReader(five), 2, func(map[string]string) { n++ }); err != nil || read != 3 || n != 2 {
 		t.Fatalf("read %d, visited %d, %v; want one over the limit seen, none visited", read, n, err)
 	}
 	// Too many series for the backend is the caller's to narrow.
-	_, err := seriesBackend(t, http.StatusUnprocessableEntity, `{"error":"the number of matching timeseries exceeds 30000"}`, nil).
+	_, err = seriesBackend(t, http.StatusUnprocessableEntity, `{"error":"the number of matching timeseries exceeds 30000"}`, nil).
 		MetricSeries(context.Background(), SelectorFor("n", "run/r"), SeriesQuery{}.WithWindow(time.Unix(9000, 0)))
 	var be *BackendError
 	if !errors.As(err, &be) || !be.ClientFault() || !strings.Contains(err.Error(), "exceeds 30000") {

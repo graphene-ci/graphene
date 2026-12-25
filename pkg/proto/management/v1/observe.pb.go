@@ -1057,7 +1057,7 @@ type MetricSeriesRequest struct {
 	StartUnixNano int64 `protobuf:"varint,2,opt,name=start_unix_nano,json=startUnixNano,proto3" json:"start_unix_nano,omitempty"`
 	EndUnixNano   int64 `protobuf:"varint,3,opt,name=end_unix_nano,json=endUnixNano,proto3" json:"end_unix_nano,omitempty"`
 	// By are the labels to tell series apart by; empty means the metric's
-	// name, "__name__", alone.
+	// name, "__name__", alone. At most 32, as are the labels below.
 	By []string `protobuf:"bytes,4,rep,name=by,proto3" json:"by,omitempty"`
 	// Labels narrow the series to those whose label equals the value — one
 	// machine, one container. A backend refuses a search over too many

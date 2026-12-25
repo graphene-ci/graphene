@@ -279,6 +279,9 @@ type Metrics interface {
 const (
 	DefaultSeriesLimit = 10000
 	MaxSeriesLimit     = 50000
+	// MaxSeriesLabels bounds the labels a listing groups or narrows by:
+	// each is kept once per group.
+	MaxSeriesLabels = 32
 	// maxSeriesRead bounds how many series one listing reads off the
 	// backend before it calls the answer truncated.
 	maxSeriesRead = 500000
@@ -309,6 +312,9 @@ func (q SeriesQuery) WithWindow(now time.Time) SeriesQuery {
 func (q SeriesQuery) Validate() error {
 	if q.Limit > MaxSeriesLimit {
 		return &ClientError{Msg: fmt.Sprintf("limit %d is above %d", q.Limit, MaxSeriesLimit)}
+	}
+	if len(q.By) > MaxSeriesLabels || len(q.Labels) > MaxSeriesLabels {
+		return &ClientError{Msg: fmt.Sprintf("at most %d labels to group by and as many to narrow by", MaxSeriesLabels)}
 	}
 	return nil
 }

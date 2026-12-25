@@ -48,10 +48,18 @@ type Result struct {
 	BaselineDigest string `json:"baselineDigest"`
 }
 
+// peers is how many edges the run declares from its machine.
+const peers = 60
+
 func main() {
 	pipeline.Main("e2e", func(ctx pipeline.Context, params Params) (Result, error) {
-		agent := pipeline.NewAgent(ctx, params.AgentId,
-			pipeline.WithLabels(map[string]string{"role": "e2e"}))
+		// More peers than one search attribute can name: the record lives
+		// and its row still carries every edge.
+		declared := []pipeline.ResourceOption{pipeline.WithLabels(map[string]string{"role": "e2e"})}
+		for i := range peers {
+			declared = append(declared, pipeline.WithFlow(fmt.Sprintf("docker/%s-storage-%d", ctx.RunId(), i), pipeline.TCP, "interconnect"))
+		}
+		agent := pipeline.NewAgent(ctx, params.AgentId, declared...)
 		if state := agent.Ready(ctx); !state.AgentConnected {
 			return Result{}, fmt.Errorf("agent ready but not connected")
 		}

@@ -260,6 +260,9 @@ func TestFullContour(t *testing.T) {
 		Resources []struct {
 			Ref    string            `json:"ref"`
 			Labels map[string]string `json:"labels"`
+			Flows  []struct {
+				To string `json:"to"`
+			} `json:"flows"`
 		} `json:"resources"`
 	}
 	if err := json.NewDecoder(listResp.Body).Decode(&listOut); err != nil {
@@ -272,6 +275,17 @@ func TestFullContour(t *testing.T) {
 	if got := listOut.Resources[0].Labels[wire.LabelRun]; got != runId {
 		t.Fatalf("system label %s: want %q, got %q (labels %v)",
 			wire.LabelRun, runId, got, listOut.Resources[0].Labels)
+	}
+	// Its sixty declared edges are past Temporal's limit on an attribute,
+	// which ends a record: it lived, and its row has them all.
+	peers := 0
+	for _, f := range listOut.Resources[0].Flows {
+		if strings.HasPrefix(f.To, "docker/"+runId+"-storage-") {
+			peers++
+		}
+	}
+	if peers != 60 {
+		t.Fatalf("the agent's row carries %d of its 60 declared edges", peers)
 	}
 
 	// One run is one trace: the server's own client started the run — the

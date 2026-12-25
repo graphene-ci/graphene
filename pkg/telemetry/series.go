@@ -52,7 +52,9 @@ func (p *PromQL) MetricSeries(ctx context.Context, sel Selector, q SeriesQuery) 
 	if err := refusal("metrics", resp); err != nil {
 		return SeriesList{}, err
 	}
-	groups := map[string]*SeriesGroup{}
+	// Groups past the largest answer are not gathered: what they would
+	// hold in memory is never sent.
+	groups, over := map[string]*SeriesGroup{}, false
 	read, err := eachSeries(resp.Body, maxSeriesRead, func(labels map[string]string) {
 		values := make([]string, len(list.By))
 		for i, name := range list.By {
@@ -61,6 +63,10 @@ func (p *PromQL) MetricSeries(ctx context.Context, sel Selector, q SeriesQuery) 
 		key := strings.Join(values, "\x00")
 		g, ok := groups[key]
 		if !ok {
+			if len(groups) >= MaxSeriesLimit {
+				over = true
+				return
+			}
 			g = &SeriesGroup{Values: values}
 			groups[key] = g
 		}
@@ -74,7 +80,7 @@ func (p *PromQL) MetricSeries(ctx context.Context, sel Selector, q SeriesQuery) 
 		list.Groups = append(list.Groups, *g)
 	}
 	slices.SortFunc(list.Groups, func(a, b SeriesGroup) int { return slices.Compare(a.Values, b.Values) })
-	list.Truncated = read > maxSeriesRead || len(list.Groups) > limit
+	list.Truncated = over || read > maxSeriesRead || len(list.Groups) > limit
 	if len(list.Groups) > limit {
 		list.Groups = slices.Clip(list.Groups[:limit])
 	}

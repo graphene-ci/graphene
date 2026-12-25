@@ -16,8 +16,8 @@ require (
 	github.com/gopherex/xshutdown v1.0.0
 	github.com/graphene-ci/agent v0.2.6
 	github.com/graphene-ci/library/docker v0.3.13
-	github.com/graphene-ci/pipeline v0.2.34
-	github.com/graphene-ci/temporal-entity v0.1.1
+	github.com/graphene-ci/pipeline v0.2.35
+	github.com/graphene-ci/temporal-entity v0.1.2
 	github.com/itchyny/gojq v0.12.19
 	github.com/minio/minio-go/v7 v7.3.0
 	github.com/robfig/cron/v3 v3.0.1

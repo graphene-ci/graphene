@@ -1178,11 +1178,6 @@ func runClose(ctx context.Context, b *nsbundle.Bundle, workflowId string) (runCl
 	return out, nil
 }
 
-// flowsFromMirror reads the edges a record mirrored into visibility.
-func flowsFromMirror(keywords []string) []*managementv1.Flow {
-	return flowsOf(ownership.FlowsFromMirror(keywords))
-}
-
 // flowsOf renders ownership flows on the wire.
 func flowsOf(flows []ownership.Flow) []*managementv1.Flow {
 	if len(flows) == 0 {
@@ -1391,11 +1386,7 @@ func resourceFromVisibility(e *workflowpb.WorkflowExecutionInfo) *managementv1.R
 	}
 	res.Phase = str(entdefine.SearchAttrPhase.GetName())
 	res.Owner = str(wire.SearchAttrOwner.GetName())
-	if p, ok := fields[wire.SearchAttrFlows.GetName()]; ok {
-		var keywords []string
-		_ = dc.FromPayload(p, &keywords)
-		res.Flows = flowsFromMirror(keywords)
-	}
+	res.Flows = flowsOf(ownership.ListedFlows(e))
 	if p, ok := fields[entdefine.SearchAttrLabels.GetName()]; ok {
 		var pairs []string
 		_ = dc.FromPayload(p, &pairs)

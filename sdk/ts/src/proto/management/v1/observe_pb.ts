@@ -629,7 +629,7 @@ export type MetricSeriesRequest = Message<"graphene.management.v1.MetricSeriesRe
 
   /**
    * By are the labels to tell series apart by; empty means the metric's
-   * name, "__name__", alone.
+   * name, "__name__", alone. At most 32, as are the labels below.
    *
    * @generated from field: repeated string by = 4;
    */
