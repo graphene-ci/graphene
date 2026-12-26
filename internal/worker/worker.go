@@ -33,7 +33,6 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
-	temporalotel "go.temporal.io/sdk/contrib/opentelemetry"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/temporal"
@@ -201,8 +200,9 @@ func New(deps Deps) (*Worker, error) {
 	// Temporal OTel one for spans — the same pair every other worker
 	// runs, so a system record and a library record answer dimensions
 	// 3-5 identically.
+	// The server serves records alone: none of them has a span over its life.
 	workerInterceptors := []interceptor.WorkerInterceptor{}
-	if tracing, terr := temporalotel.NewTracingInterceptor(temporalotel.TracerOptions{}); terr == nil {
+	if tracing, terr := obs.Tracing(""); terr == nil {
 		workerInterceptors = append(workerInterceptors, tracing)
 	}
 	// obs sits INSIDE tracing so the open span gets the subject.

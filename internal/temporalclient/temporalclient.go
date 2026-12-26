@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"go.temporal.io/sdk/client"
-	temporalotel "go.temporal.io/sdk/contrib/opentelemetry"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/log"
 
@@ -23,7 +22,7 @@ import (
 // Every client of the server comes from here — a second dial site is one
 // that starts workflows without a trace.
 func Dial(hostPort, namespace string, logger log.Logger) (client.Client, error) {
-	tracing, err := temporalotel.NewTracingInterceptor(temporalotel.TracerOptions{})
+	tracing, err := obs.Tracing("")
 	if err != nil {
 		return nil, fmt.Errorf("tracing interceptor: %w", err)
 	}
